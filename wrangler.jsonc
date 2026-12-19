@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ai-novel-studio-mcp",
+  "main": "worker/mcpWorker.ts",
+  "compatibility_date": "2025-03-01",
+  "workers_dev": true,
+  "vars": {
+    "ALLOWED_ORIGIN": "https://ainovelstudio.pages.dev"
+  }
+}
