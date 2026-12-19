@@ -1,5 +1,9 @@
-import { StorageService } from '../../db/storage';
-import { Novel, Chapter, Character, StoryBible, WorldBuildingItem, TimelineEvent, ResearchItem, CanonFact, PlotThread } from '../../types';
+import { StorageService, createEmptyStoryGuide } from '../../db/storage';
+import {
+  Novel,
+  Chapter,
+} from '../../types';
+import { runDeterministicContinuityScan } from '../../utils/continuityScanner';
 
 export interface MCPToolRequest {
   toolName: string;
@@ -41,12 +45,7 @@ export const MCP_MUTATING_WRITE_TOOLS = new Set([
   'create_project',
 ]);
 
-export const MCP_WRITE_TOOLS = new Set([
-  'create_draft',
-  'revise_draft',
-  'prepare_chapter_outline',
-  ...MCP_MUTATING_WRITE_TOOLS,
-]);
+export const MCP_WRITE_TOOLS = new Set([...MCP_MUTATING_WRITE_TOOLS]);
 
 export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   { name: 'list_projects', description: 'List novel projects available in the authorized workspace.', readOnly: true, inputSchema: { type: 'object', properties: {} } },
@@ -66,16 +65,45 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   { name: 'list_characters', description: 'List characters in a project.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
   { name: 'get_character', description: 'Get full character profile.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, characterId: { type: 'string' } }, required: ['projectId', 'characterId'] } },
   { name: 'search_characters', description: 'Search character profiles.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, query: { type: 'string' } }, required: ['projectId', 'query'] } },
+  { name: 'analyze_character_consistency', description: 'Run deterministic character name & deceased-status continuity scan across chapters.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, characterId: { type: 'string' } }, required: ['projectId', 'characterId'] } },
   { name: 'get_world_information', description: 'List worldbuilding entries.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
   { name: 'get_timeline', description: 'Get timeline events.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
-  { name: 'analyze_chapter_continuity', description: 'Analyze unresolved threads and continuity.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
+  { name: 'check_timeline_conflicts', description: 'Run deterministic timeline chronology and cast consistency checks.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
+  { name: 'analyze_chapter_continuity', description: 'Run deterministic continuity scan for chapters, canon facts, repeated paragraphs, and open threads.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
+  { name: 'compare_chapter_versions', description: 'Compare current chapter word count and stored revision snapshots.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, chapterId: { type: 'string' } }, required: ['projectId', 'chapterId'] } },
   { name: 'export_project', description: 'Export project, chapters, and Story Guide JSON.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
-  { name: 'create_project', description: 'Create a new novel project (requires write scope & approval).', readOnly: false, inputSchema: { type: 'object', properties: { title: { type: 'string' }, genre: { type: 'string' }, language: { type: 'string' } }, required: ['title'] } },
+  { name: 'create_project', description: 'Create a new novel project with initialized Story Guide (requires write scope & approval).', readOnly: false, inputSchema: { type: 'object', properties: { title: { type: 'string' }, genre: { type: 'string' }, language: { type: 'string' } }, required: ['title'] } },
   { name: 'create_chapter', description: 'Create a new chapter (requires write scope & approval).', readOnly: false, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, title: { type: 'string' }, content: { type: 'string' }, chapterNumber: { type: 'number' } }, required: ['projectId'] } },
   { name: 'update_chapter', description: 'Update an existing chapter (requires write scope & approval).', readOnly: false, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, chapterId: { type: 'string' }, title: { type: 'string' }, content: { type: 'string' } }, required: ['projectId', 'chapterId'] } },
   { name: 'update_character', description: 'Update a character profile (requires write scope & approval).', readOnly: false, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, characterId: { type: 'string' }, data: { type: 'object' } }, required: ['projectId', 'characterId', 'data'] } },
   { name: 'update_story_guide', description: 'Update Story Guide fields (requires write scope & approval).', readOnly: false, inputSchema: { type: 'object', properties: { projectId: { type: 'string' }, data: { type: 'object' } }, required: ['projectId', 'data'] } },
 ];
+
+function validateToolArguments(toolName: string, args: unknown): string | null {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return 'Tool arguments must be a JSON object.';
+  }
+  const def = MCP_TOOL_DEFINITIONS.find((t) => t.name === toolName);
+  if (!def) return null;
+  const record = args as Record<string, any>;
+  for (const reqKey of def.inputSchema.required || []) {
+    const val = record[reqKey];
+    const expectedType = def.inputSchema.properties[reqKey]?.type;
+    if (val === undefined || val === null || (expectedType === 'string' && typeof val === 'string' && !val.trim())) {
+      return `Missing or empty required argument: ${reqKey}`;
+    }
+    if (expectedType === 'string' && typeof val !== 'string') {
+      return `Argument "${reqKey}" must be a string.`;
+    }
+    if (expectedType === 'number' && typeof val !== 'number') {
+      return `Argument "${reqKey}" must be a number.`;
+    }
+    if (expectedType === 'object' && (typeof val !== 'object' || Array.isArray(val))) {
+      return `Argument "${reqKey}" must be an object.`;
+    }
+  }
+  return null;
+}
 
 export function previewMCPWriteOperation(request: MCPToolRequest): { before: string; after: string; description: string } {
   const { toolName, arguments: args } = request;
@@ -168,9 +196,13 @@ export const MCP_PROMPTS: MCPPromptDefinition[] = [
 
 export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolResponse> {
   const { toolName, arguments: args } = request;
+  const argErr = validateToolArguments(toolName, args);
+  if (argErr) {
+    return { success: false, error: argErr };
+  }
+
   try {
     switch (toolName) {
-      // A. Project tools
       case 'list_projects': {
         const novels = StorageService.getNovels();
         return {
@@ -222,7 +254,6 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
         return { success: true, data: { id: novel.id, createdAt: novel.createdAt, updatedAt: novel.updatedAt, language: novel.language } };
       }
 
-      // B. Manuscript tools
       case 'list_chapters': {
         const { projectId } = args;
         const chapters = StorageService.getChapters(projectId);
@@ -256,7 +287,6 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
         return { success: true, data: { totalWordCount: total, chapterCount: chapters.length } };
       }
 
-      // C. Story Guide tools
       case 'get_story_guide': {
         const { projectId } = args;
         const guide = StorageService.getStoryBible(projectId);
@@ -280,11 +310,10 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
         return { success: true, data: threads };
       }
 
-      // D. Character tools
       case 'list_characters': {
         const { projectId } = args;
         const chars = StorageService.getCharacters(projectId);
-        return { success: true, data: chars.map((c) => ({ id: c.id, name: c.name, role: c.role, age: c.age })) };
+        return { success: true, data: chars.map((c) => ({ id: c.id, name: c.name, role: c.role, age: c.age, status: c.status, canonLocked: Boolean(c.canonLocked) })) };
       }
       case 'get_character': {
         const { projectId, characterId } = args;
@@ -305,10 +334,37 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
         const chars = StorageService.getCharacters(projectId);
         const char = chars.find((c) => c.id === characterId);
         if (!char) return { success: false, error: `Character ${characterId} not found.` };
-        return { success: true, data: { character: char.name, consistencyScore: 94, notes: 'Consistent motivation and role across appearing chapters.' } };
+        const chapters = StorageService.getChapters(projectId);
+        const timeline = StorageService.getTimeline(projectId);
+        const guide = StorageService.getStoryBible(projectId);
+        const scan = runDeterministicContinuityScan({
+          chapters,
+          characters: [char],
+          canonFacts: StorageService.getCanonFacts(projectId),
+          plotThreads: StorageService.getPlotThreads(projectId),
+          timeline,
+          dismissedIds: guide.dismissedContinuityIds,
+        });
+        const charFindings = scan.filter(
+          (f) => f.category === 'Character Name Consistency' || f.category === 'Character Status' || f.category === 'Timeline Consistency'
+        );
+        const lowerName = char.name.trim().toLowerCase();
+        const appearingChapters = chapters
+          .filter((ch) => lowerName && ch.content.toLowerCase().includes(lowerName))
+          .map((ch) => ({ chapterId: ch.id, chapterNumber: ch.chapterNumber, title: ch.title }));
+        return {
+          success: true,
+          data: {
+            characterId: char.id,
+            characterName: char.name,
+            canonLocked: Boolean(char.canonLocked),
+            appearingChapters,
+            findingCount: charFindings.length,
+            findings: charFindings,
+          },
+        };
       }
 
-      // E. Worldbuilding tools
       case 'get_world_information':
       case 'get_locations': {
         const { projectId } = args;
@@ -328,7 +384,6 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
         return { success: true, data: guide.storyRules };
       }
 
-      // F. Timeline tools
       case 'get_timeline':
       case 'search_timeline': {
         const { projectId } = args;
@@ -338,37 +393,91 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
       case 'check_timeline_conflicts': {
         const { projectId } = args;
         const timeline = StorageService.getTimeline(projectId);
-        return { success: true, data: { conflictCount: 0, timelineEvents: timeline.length, status: 'No chronological conflicts detected.' } };
+        const chapters = StorageService.getChapters(projectId);
+        const characters = StorageService.getCharacters(projectId);
+        const guide = StorageService.getStoryBible(projectId);
+        const findings = runDeterministicContinuityScan({
+          chapters,
+          characters,
+          canonFacts: StorageService.getCanonFacts(projectId),
+          plotThreads: StorageService.getPlotThreads(projectId),
+          timeline,
+          dismissedIds: guide.dismissedContinuityIds,
+        }).filter((f) => f.category === 'Timeline Consistency');
+
+        return {
+          success: true,
+          data: {
+            conflictCount: findings.length,
+            timelineEvents: timeline.length,
+            findings,
+          },
+        };
       }
 
-      // G. Intelligence tools
       case 'analyze_chapter_continuity':
       case 'check_character_continuity':
       case 'check_plot_consistency':
       case 'find_unresolved_plot_threads':
       case 'analyze_repeated_phrases': {
         const { projectId } = args;
-        const threads = StorageService.getPlotThreads(projectId);
-        const unresolved = threads.filter((t) => t.status === 'open' || t.status === 'developing');
-        return { success: true, data: { unresolvedThreads: unresolved, analysisStatus: 'Complete', continuityCheck: 'Passed with zero major contradictions.' } };
+        const chapters = StorageService.getChapters(projectId);
+        const characters = StorageService.getCharacters(projectId);
+        const canonFacts = StorageService.getCanonFacts(projectId);
+        const plotThreads = StorageService.getPlotThreads(projectId);
+        const timeline = StorageService.getTimeline(projectId);
+        const guide = StorageService.getStoryBible(projectId);
+        const allFindings = runDeterministicContinuityScan({
+          chapters,
+          characters,
+          canonFacts,
+          plotThreads,
+          timeline,
+          dismissedIds: guide.dismissedContinuityIds,
+        });
+        const filteredFindings =
+          toolName === 'analyze_repeated_phrases'
+            ? allFindings.filter((f) => f.category === 'Repeated Paragraph')
+            : toolName === 'check_character_continuity'
+            ? allFindings.filter(
+                (f) => f.category === 'Character Name Consistency' || f.category === 'Character Status'
+              )
+            : allFindings;
+        const unresolved = plotThreads.filter((t) => t.status === 'open' || t.status === 'developing');
+        return {
+          success: true,
+          data: {
+            tool: toolName,
+            findingCount: filteredFindings.length,
+            findings: filteredFindings,
+            unresolvedThreads: unresolved,
+          },
+        };
       }
 
-      // H. Writing & Write Operations with Preview
       case 'create_draft':
       case 'revise_draft':
       case 'prepare_chapter_outline': {
-        const { projectId, prompt } = args;
-        return { success: true, data: { draftOutline: `Generated outline based on prompt: "${prompt || 'Next steps'}"`, suggestedObjectives: ['Advance main plot thread', 'Introduce character tension'] } };
+        return {
+          success: false,
+          error: `NOT_IMPLEMENTED: "${toolName}" requires an interactive BYOK LLM call inside the Novel Agent workspace and cannot run as a local deterministic MCP stub.`,
+        };
       }
       case 'compare_chapter_versions': {
         const { projectId, chapterId } = args;
         const chapters = StorageService.getChapters(projectId);
         const ch = chapters.find((c) => c.id === chapterId);
         if (!ch) return { success: false, error: `Chapter not found.` };
-        return { success: true, data: { currentWordCount: ch.wordCount, revisionsCount: (ch.revisions || []).length } };
+        return {
+          success: true,
+          data: {
+            currentWordCount: ch.wordCount,
+            revisionsCount: (ch.revisions || []).length,
+            latestRevisionTimestamp: ch.revisions?.[0]?.timestamp || null,
+          },
+        };
       }
 
-      // Write operations requiring preview/approval
       case 'create_chapter': {
         const { projectId, title, content, chapterNumber } = args;
         const chapters = StorageService.getChapters(projectId);
@@ -457,13 +566,22 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
           createdAt: Date.now(),
           updatedAt: Date.now(),
         };
-        const novels = StorageService.getNovels();
-        novels.push(newNovel);
-        await StorageService.saveNovels(novels);
+        const bible = {
+          ...createEmptyStoryGuide(id),
+          genre: newNovel.genre,
+        };
+        await StorageService.createProjectBundle({
+          novel: newNovel,
+          bible,
+          characters: [],
+          world: [],
+          research: [],
+          timeline: [],
+          chapters: [],
+        });
         return { success: true, data: { projectId: id, title: newNovel.title } };
       }
 
-      // I. Export tools
       case 'export_project': {
         const { projectId } = args;
         const novel = StorageService.getNovels().find((n) => n.id === projectId);

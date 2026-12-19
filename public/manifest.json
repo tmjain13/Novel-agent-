@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "AI Novel Studio",
-  "short_name": "NovelStudio",
+  "name": "Novel Agent",
+  "short_name": "Novel Agent",
   "description": "Universal, multi-project, local-first BYOK AI writing workspace for novels, scripts, and fiction.",
   "start_url": "/",
   "scope": "/",

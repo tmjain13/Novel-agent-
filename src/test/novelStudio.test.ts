@@ -111,7 +111,7 @@ async function deleteTestDatabase() {
   });
 }
 
-describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suite', () => {
+describe('Novel Agent — Real IndexedDB, Security, Isolation & Context Suite', () => {
   beforeEach(async () => {
     localStorage.clear();
     geminiMockState.generateContent.mockReset();
@@ -1884,14 +1884,14 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
     expect(viteCfg).toContain('/assets/AIConnectionsModal-');
     expect(viteCfg).toContain('/assets/ModelComparisonTab-');
     expect(viteCfg).toContain('shouldPrecacheAsset');
-    expect(viteCfg).toContain('ai-novel-studio-v3-');
+    expect(viteCfg).toContain('novel-agent-v4-');
 
     const swSrc = fs.readFileSync(path.resolve('public/sw.js'), 'utf-8');
     expect(swSrc).toContain('/* __CACHE_NAME__ */');
     expect(swSrc).toContain('/* __PRECACHE_ASSETS__ */');
     // skipWaiting runs strictly after cache.addAll resolves so failed updates leave existing offline cache intact
     expect(swSrc).toMatch(/cache\.addAll\(ASSETS_TO_CACHE\)\)\s*\/\/.*\n\s*\.then\(\(\)\s*=>\s*self\.skipWaiting\(\)\)/);
-    expect(swSrc).toContain("cacheName !== CACHE_NAME && cacheName.startsWith('ai-novel-studio-')");
+    expect(swSrc).toContain("cacheName.startsWith('novel-agent-') || cacheName.startsWith('ai-novel-studio-')");
   });
 
   it('33. [SOURCE CHECK] Keeps metadata.json, .env.example, and package.json strictly consistent with client-only BYOK', () => {
@@ -2350,6 +2350,7 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
     const roSession = LocalBridgeService.createSession('Test Client RO', 'read-only', ['proj-allowed']);
     expect(roSession.token).toContain('mcp_token_');
     // Plaintext token MUST NEVER exist in localStorage
+    expect(localStorage.getItem('novel_agent_mcp_sessions') || '').not.toContain(roSession.token);
     expect(localStorage.getItem('ai_novel_studio_mcp_sessions') || '').not.toContain(roSession.token);
 
     // Attempt write tool with read-only session -> denied
@@ -2408,7 +2409,7 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
   it('46. [MOCKED FETCH] Marks A2AAdapter experimental and performs full MCP initialize -> tools/list -> tools/call without persisting bearer keys', async () => {
     MCPClientService.clearAllSessionCredentialsForTests();
     const localCard = A2AAdapter.getLocalAgentCard();
-    expect(localCard.agentId).toBe('ai-novel-studio-agent-v1');
+    expect(localCard.agentId).toBe('novel-agent-v1');
     expect(localCard.experimental).toBe(true);
     expect(localCard.status).toBe('experimental-discovery-only');
     expect(localCard.limitations.length).toBeGreaterThan(0);
@@ -2479,6 +2480,7 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
     expect(conn.hasSessionCredential).toBe(true);
     expect(conn.tools).toHaveLength(1);
     expect(conn.resources).toHaveLength(1);
+    expect(localStorage.getItem('novel_agent_external_mcp_connectors') || '').not.toContain(bearerSecret);
     expect(localStorage.getItem('ai_novel_studio_external_mcp_connectors') || '').not.toContain(bearerSecret);
 
     const toolRes = await MCPClientService.executeExternalTool(conn.id, 'external_research_tool', { query: 'dynasty' });
@@ -2542,7 +2544,12 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
         headers: req.headers as Record<string, string>,
         body: req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS' ? undefined : bodyBuf,
       });
-      const webRes = await mcpWorker.fetch(webReq, { STORAGE_PROVIDER: storageProvider });
+      const webRes = await mcpWorker.fetch(webReq, {
+        STORAGE_PROVIDER: storageProvider,
+        ALLOW_IN_MEMORY_KV_FOR_TESTS: 'true',
+        ENABLE_REMOTE_WRITES: 'true',
+        VERIFY_ID_TOKEN: async (tok) => (tok === 'fb-owner-1' ? { uid: 'author-1' } : null),
+      });
       res.statusCode = webRes.status;
       webRes.headers.forEach((v, k) => res.setHeader(k, v));
       const respBuf = Buffer.from(await webRes.arrayBuffer());
@@ -2560,19 +2567,23 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
       const prm = await prmRes.json();
       expect(prm.resource).toBe(`${baseUrl}/mcp`);
 
-      // 2. Real OAuth 2.1 PKCE (S256) authorize + token exchange
+      // 2. Real OAuth 2.1 PKCE (S256) authorize (Firebase Bearer verified) + token exchange
       const codeVerifier = 'a_valid_rfc7636_pkce_code_verifier_string_with_43_plus_chars_12345';
       const codeChallenge = await computeS256CodeChallenge(codeVerifier);
       const authRes = await fetch(`${baseUrl}/oauth/authorize`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: 'Bearer fb-owner-1',
+        },
         body: JSON.stringify({
           client_id: 'chatgpt-client',
           redirect_uri: 'https://chatgpt.com/connector/oauth/callback',
           code_challenge: codeChallenge,
           code_challenge_method: 'S256',
           scope: 'mcp:read mcp:write',
-          user_id: 'author-1',
+          write_consent_granted: true,
           authorized_projects: ['remote-proj-1'],
         }),
       });
@@ -2609,8 +2620,45 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
       const readRes = await MCPClientService.readExternalResource(conn.id, 'novel://remote-proj-1/overview');
       expect(readRes.contents[0].text).toContain('Remote Chronicles');
 
-      // 5. Execute Streamable SSE tool call directly over Accept: text/event-stream
-      const sseRes = await fetch(`${baseUrl}/mcp`, {
+      // 5. Execute Streamable SSE tool call requiring out-of-band authenticated owner approval
+      const sseProposalRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokJson.access_token}`,
+          'Mcp-Session-Id': conn.sessionId!,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 98,
+          method: 'tools/call',
+          params: {
+            name: 'update_chapter',
+            arguments: { projectId: 'remote-proj-1', chapterId: 'ch-remote-1', content: 'Approved SSE update', approved: true },
+          },
+        }),
+      });
+      expect(sseProposalRes.headers.get('content-type')).toContain('text/event-stream');
+      const proposalText = await sseProposalRes.text();
+      expect(proposalText).toContain('requiresApproval');
+      expect(storedChapters[0].content).toBe('Initial remote manuscript text.');
+      const proposalData = JSON.parse(proposalText.split('data: ')[1].trim());
+      const approvalId = proposalData.result.approvalId;
+
+      // Owner approves out-of-band using verified Firebase Bearer token
+      const approveRes = await fetch(`${baseUrl}/api/approvals/${approvalId}/approve`, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer fb-owner-1',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ expectedContentHash: proposalData.result.contentHash }),
+      });
+      expect(approveRes.status).toBe(200);
+
+      // Replay with verified approvalId -> commits update over SSE
+      const sseCommitRes = await fetch(`${baseUrl}/mcp`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${tokJson.access_token}`,
@@ -2624,12 +2672,12 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
           method: 'tools/call',
           params: {
             name: 'update_chapter',
-            arguments: { projectId: 'remote-proj-1', chapterId: 'ch-remote-1', content: 'Approved SSE update', approved: true },
+            arguments: { projectId: 'remote-proj-1', chapterId: 'ch-remote-1', content: 'Approved SSE update', approvalId },
           },
         }),
       });
-      expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
-      const sseBody = await sseRes.text();
+      expect(sseCommitRes.headers.get('content-type')).toContain('text/event-stream');
+      const sseBody = await sseCommitRes.text();
       expect(sseBody).toContain('event: message');
       expect(sseBody).toContain('Approved SSE update');
       expect(storedChapters[0].content).toBe('Approved SSE update');
@@ -2643,22 +2691,31 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
     const origin = 'https://mcp.example.test';
     const verifier = 'secure_pkce_verifier_value_at_least_43_characters_long_987654';
     const challenge = await computeS256CodeChallenge(verifier);
+    const workerTestEnv = {
+      ALLOW_IN_MEMORY_KV_FOR_TESTS: 'true',
+      ENABLE_REMOTE_WRITES: 'true',
+      VERIFY_ID_TOKEN: async (tok: string) => (tok === 'fb-u1-token' ? { uid: 'u1' } : null),
+    };
 
     // A. Authorize read-only token scoped to proj-only-1
     const authRes = await mcpWorker.fetch(
       new Request(`${origin}/oauth/authorize`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: 'Bearer fb-u1-token',
+        },
         body: JSON.stringify({
           client_id: 'c1',
           redirect_uri: 'https://app.test/cb',
           code_challenge: challenge,
           code_challenge_method: 'S256',
           scope: 'mcp:read',
-          user_id: 'u1',
           authorized_projects: ['proj-only-1'],
         }),
-      })
+      }),
+      workerTestEnv
     );
     const { code } = await authRes.json();
 
@@ -2674,7 +2731,8 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
           client_id: 'c1',
           redirect_uri: 'https://app.test/cb',
         }),
-      })
+      }),
+      workerTestEnv
     );
     expect(badPkce.status).toBe(400);
 
@@ -2690,7 +2748,8 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
           client_id: 'c1',
           redirect_uri: 'https://app.test/cb',
         }),
-      })
+      }),
+      workerTestEnv
     );
     expect(replay.status).toBe(400);
 
@@ -2698,17 +2757,22 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
     const rwAuth = await mcpWorker.fetch(
       new Request(`${origin}/oauth/authorize`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: 'Bearer fb-u1-token',
+        },
         body: JSON.stringify({
           client_id: 'c1',
           redirect_uri: 'https://app.test/cb',
           code_challenge: challenge,
           code_challenge_method: 'S256',
           scope: 'mcp:read mcp:write',
-          user_id: 'u1',
+          write_consent_granted: true,
           authorized_projects: ['proj-1'],
         }),
-      })
+      }),
+      workerTestEnv
     );
     const { code: rwCode } = await rwAuth.json();
     const rwTokRes = await mcpWorker.fetch(
@@ -2722,12 +2786,13 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
           client_id: 'c1',
           redirect_uri: 'https://app.test/cb',
         }),
-      })
+      }),
+      workerTestEnv
     );
     const { access_token } = await rwTokRes.json();
 
     // Missing bearer returns 401 with WWW-Authenticate
-    const noAuth = await mcpWorker.fetch(new Request(`${origin}/mcp`, { method: 'POST' }));
+    const noAuth = await mcpWorker.fetch(new Request(`${origin}/mcp`, { method: 'POST' }), workerTestEnv);
     expect(noAuth.status).toBe(401);
     expect(noAuth.headers.get('WWW-Authenticate')).toContain('oauth-protected-resource');
 
@@ -2737,7 +2802,8 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
         method: 'POST',
         headers: { Authorization: `Bearer ${access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
-      })
+      }),
+      workerTestEnv
     );
     const sid = initRes.headers.get('Mcp-Session-Id')!;
     expect(sid).toMatch(/^mcp_sess_/);
@@ -2748,7 +2814,8 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
         method: 'POST',
         headers: { Authorization: `Bearer ${access_token}`, 'Mcp-Session-Id': sid, 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_projects', arguments: {} } }),
-      })
+      }),
+      workerTestEnv
     );
     const noStoreJson = await noStoreRes.json();
     expect(noStoreJson.result.isError).toBe(true);
@@ -2781,12 +2848,12 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
         headers: { Authorization: `Bearer ${access_token}`, 'Mcp-Session-Id': sid, 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'list_chapters', arguments: { projectId: 'proj-2' } } }),
       }),
-      { STORAGE_PROVIDER: mockStore }
+      { ...workerTestEnv, STORAGE_PROVIDER: mockStore }
     );
     const crossJson = await crossProject.json();
     expect(crossJson.error.code).toBe(-32003);
 
-    // Unapproved write returns requiresApproval and does NOT mutate
+    // Unapproved write returns requiresApproval and does NOT mutate (even if client claims approved: true)
     const unapprovedWrite = await mcpWorker.fetch(
       new Request(`${origin}/mcp`, {
         method: 'POST',
@@ -2795,10 +2862,10 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
           jsonrpc: '2.0',
           id: 4,
           method: 'tools/call',
-          params: { name: 'update_chapter', arguments: { projectId: 'proj-1', chapterId: 'c1', content: 'New' } },
+          params: { name: 'update_chapter', arguments: { projectId: 'proj-1', chapterId: 'c1', content: 'New', approved: true } },
         }),
       }),
-      { STORAGE_PROVIDER: mockStore }
+      { ...workerTestEnv, STORAGE_PROVIDER: mockStore }
     );
     const unapprovedJson = await unapprovedWrite.json();
     expect(unapprovedJson.result.requiresApproval).toBe(true);
@@ -2810,14 +2877,16 @@ describe('AI Novel Studio — Real IndexedDB, Security, Isolation & Context Suit
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: access_token }),
-      })
+      }),
+      workerTestEnv
     );
     const afterRevoke = await mcpWorker.fetch(
       new Request(`${origin}/mcp`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${access_token}`, 'Mcp-Session-Id': sid, 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/list', params: {} }),
-      })
+      }),
+      workerTestEnv
     );
     expect(afterRevoke.status).toBe(401);
   });

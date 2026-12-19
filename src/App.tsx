@@ -20,6 +20,7 @@ import { LeftSidebar, WorkspaceView } from './components/LeftSidebar';
 import { OfflineBanner } from './components/PWAInstallButton';
 import { AllSeasonAtmosphereOverlay } from './components/AllSeasonAtmosphereOverlay';
 import { useDialogAccessibility } from './hooks/useDialogAccessibility';
+import './services/mcp/localBridge';
 
 const AIChatWorkspace = lazy(() =>
   import('./components/AIChatWorkspace').then((m) => ({ default: m.AIChatWorkspace }))
@@ -368,7 +369,7 @@ export default function App() {
       <div className="min-h-screen supports-[height:100dvh]:min-h-[100dvh] bg-[#FAF9F6] dark:bg-[#111113] text-zinc-900 dark:text-zinc-100 flex items-center justify-center">
         <div className="flex items-center gap-3 text-sm font-medium">
           <div className="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-          Loading AI Novel Studio...
+          Loading Novel Agent...
         </div>
       </div>
     );
@@ -458,7 +459,7 @@ export default function App() {
               </button>
               <div className="min-w-0">
                 <div className="font-display font-semibold text-sm sm:text-base truncate">
-                  {activeProject ? activeProject.title : 'AI Novel Studio'}
+                  {activeProject ? activeProject.title : 'Novel Agent'}
                 </div>
                 {activeProject && (
                   <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">

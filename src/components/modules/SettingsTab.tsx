@@ -5,6 +5,7 @@ import { PROVIDER_CATALOG } from '../../services/ai/providerRegistry';
 import { useOnlineStatus } from '../../hooks/usePWA';
 import { LocalBridgeService, ConnectorSession, MCPConfig, PendingWriteApproval } from '../../services/mcp/localBridge';
 import { MCPClientService, ExternalMCPConnection } from '../../services/mcp/mcpClient';
+import { A2AAdapter } from '../../services/mcp/a2aAdapter';
 import {
   initGoogleDriveAuthListener,
   signInWithGoogleDriveBYOS,
@@ -106,8 +107,10 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [extRunnerTool, setExtRunnerTool] = useState('');
   const [extRunnerArgs, setExtRunnerArgs] = useState('{}');
   const [extRunnerRunning, setExtRunnerRunning] = useState(false);
+  const [extRunnerConfirmWrite, setExtRunnerConfirmWrite] = useState(false);
   const [extRunnerOutput, setExtRunnerOutput] = useState<{ ok: boolean; text: string } | null>(null);
   const [extResourceOutput, setExtResourceOutput] = useState<{ uri: string; text: string } | null>(null);
+  const [motionStatus, setMotionStatus] = useState<string | null>(null);
 
   const [driveUserEmail, setDriveUserEmail] = useState<string | null>(() => getGoogleDriveUser()?.email || null);
   const [driveHasToken, setDriveHasToken] = useState<boolean>(() => Boolean(getGoogleDriveAccessToken()));
@@ -116,7 +119,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const [driveFiles, setDriveFiles] = useState<DriveFileSummary[]>([]);
   const [driveStatus, setDriveStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [driveConfirmAction, setDriveConfirmAction] = useState<
-    | { type: 'push-active'; projectId: string; title: string }
+    | { type: 'push-active'; projectId: string; title: string; forceOverwrite?: boolean }
     | { type: 'pull-remote'; projectId: string; title: string }
     | { type: 'delete-remote'; projectId: string; title: string }
     | null
@@ -148,7 +151,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       setDriveFiles(files);
       setDriveStatus({
         ok: true,
-        text: files.length === 0 ? 'Connected to Google Drive. No AI Novel Studio BYOS project files found yet.' : `Found ${files.length} BYOS project backup(s) in Google Drive.`,
+        text: files.length === 0 ? 'Connected to Google Drive. No Novel Agent BYOS project files found yet.' : `Found ${files.length} BYOS project backup(s) in Google Drive.`,
       });
     } catch (err: any) {
       setDriveHasToken(Boolean(getGoogleDriveAccessToken()));
@@ -185,16 +188,32 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       if (action.type === 'push-active') {
         const novel = StorageService.getNovels().find((n) => n.id === action.projectId);
         if (!novel) throw new Error('Active project not found in local IndexedDB.');
-        await adapter.writeProjectBundle({
-          schemaVersion: 3,
-          format: 'ai-novel-studio-byos-v1',
-          updatedAt: Date.now(),
-          novel,
-          storyBible: StorageService.getStoryBible(novel.id),
-          chapters: StorageService.getChapters(novel.id),
-        });
+        const matchingRemote = driveFiles.find((f) => f.projectId === novel.id);
+        await adapter.writeProjectBundle(
+          {
+            schemaVersion: 3,
+            format: 'novel-agent-byos-v1',
+            updatedAt: Date.now(),
+            novel,
+            storyBible: StorageService.getStoryBible(novel.id),
+            chapters: StorageService.getChapters(novel.id),
+            characters: StorageService.getCharacters(novel.id),
+            world: StorageService.getWorld(novel.id),
+            timeline: StorageService.getTimeline(novel.id),
+            research: StorageService.getResearch(novel.id),
+            canonFacts: StorageService.getCanonFacts(novel.id),
+            plotThreads: StorageService.getPlotThreads(novel.id),
+            styleProfile: StorageService.getStyleProfile(novel.id),
+            conversations: StorageService.getConversations(novel.id),
+            projectFiles: StorageService.getProjectFiles(novel.id),
+          },
+          {
+            expectedRemoteUpdatedAt: matchingRemote?.updatedAt,
+            forceOverwrite: action.forceOverwrite,
+          }
+        );
         await refreshDriveFiles();
-        setDriveStatus({ ok: true, text: `Synced "${novel.title}" to Google Drive (BYOS).` });
+        setDriveStatus({ ok: true, text: `Synced full project bundle for "${novel.title}" to Google Drive (BYOS).` });
       } else if (action.type === 'pull-remote') {
         const bundle = await adapter.readProjectBundle(action.projectId);
         if (!bundle) throw new Error('Project file could not be read from Google Drive.');
@@ -203,16 +222,30 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           const all = StorageService.getNovels().map((n) => (n.id === bundle.novel.id ? bundle.novel : n));
           await StorageService.saveNovels(all);
           await StorageService.saveStoryBible(bundle.storyBible);
-          await StorageService.saveChapters(bundle.novel.id, bundle.chapters);
+          await StorageService.saveChapters(bundle.novel.id, bundle.chapters || []);
+          if (Array.isArray(bundle.characters)) await StorageService.saveCharacters(bundle.novel.id, bundle.characters);
+          if (Array.isArray(bundle.world)) await StorageService.saveWorld(bundle.novel.id, bundle.world);
+          if (Array.isArray(bundle.timeline)) await StorageService.saveTimeline(bundle.novel.id, bundle.timeline);
+          if (Array.isArray(bundle.research)) await StorageService.saveResearch(bundle.novel.id, bundle.research);
+          if (Array.isArray(bundle.canonFacts)) await StorageService.saveCanonFacts(bundle.novel.id, bundle.canonFacts);
+          if (Array.isArray(bundle.plotThreads)) await StorageService.savePlotThreads(bundle.novel.id, bundle.plotThreads);
+          if (bundle.styleProfile) await StorageService.saveStyleProfile(bundle.styleProfile);
+          if (Array.isArray(bundle.conversations)) await StorageService.saveConversations(bundle.novel.id, bundle.conversations);
+          if (Array.isArray(bundle.projectFiles)) await StorageService.saveProjectFiles(bundle.novel.id, bundle.projectFiles);
         } else {
           await StorageService.createProjectBundle({
             novel: bundle.novel,
             bible: bundle.storyBible,
-            characters: [],
-            world: [],
-            research: [],
-            timeline: [],
-            chapters: bundle.chapters,
+            characters: bundle.characters || [],
+            world: bundle.world || [],
+            research: bundle.research || [],
+            timeline: bundle.timeline || [],
+            chapters: bundle.chapters || [],
+            canonFacts: bundle.canonFacts || [],
+            plotThreads: bundle.plotThreads || [],
+            styleProfile: bundle.styleProfile,
+            conversations: bundle.conversations || [],
+            projectFiles: bundle.projectFiles || [],
           });
         }
         onRefreshNovels();
@@ -271,7 +304,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `ai-novel-studio-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `novel-agent-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       setDiagExportStatus('Sanitized diagnostic report downloaded locally. Zero API keys or prose included.');
@@ -575,21 +608,22 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <button
               type="button"
               onClick={async () => {
+                setMotionStatus(null);
                 if (typeof (DeviceMotionEvent as any).requestPermission === 'function') {
                   try {
                     const response = await (DeviceMotionEvent as any).requestPermission();
                     if (response === 'granted') {
                       localStorage.setItem('ai_novel_studio_shake_enabled', 'true');
                       window.dispatchEvent(new CustomEvent('season-settings-changed'));
-                      alert('Motion permission granted! Shake gestures are active.');
+                      setMotionStatus('Motion permission granted. Shake gestures are active.');
                     } else {
-                      alert('Motion permission denied.');
+                      setMotionStatus('Motion permission denied by device.');
                     }
                   } catch (err) {
-                    alert('Motion permission error: ' + String(err));
+                    setMotionStatus(`Motion permission error: ${String(err)}`);
                   }
                 } else {
-                  alert('Device motion permission API not required on this device / browser.');
+                  setMotionStatus('Device motion permission API is not required on this device or browser.');
                 }
               }}
               className="min-h-[38px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
@@ -611,6 +645,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <span>⏱️</span> Preview Season (7s)
             </button>
           </div>
+          {motionStatus && (
+            <p role="status" className="text-[11px] text-zinc-600 dark:text-zinc-300">
+              {motionStatus}
+            </p>
+          )}
         </div>
 
         <div className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
@@ -873,7 +912,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
           {driveHasToken
             ? `Connected as ${driveUserEmail || 'Google User'} · OAuth token held in session RAM only (cleared on reload or disconnect).`
-            : 'Not signed in. AI Novel Studio operates 100% locally in IndexedDB without Google Drive.'}
+            : 'Not signed in. Novel Agent operates 100% locally in IndexedDB without Google Drive.'}
         </div>
 
         {driveHasToken && (
@@ -882,22 +921,40 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800">
                 <div>
                   <div className="font-semibold">Active Project: {activeProject.title}</div>
-                  <div className="text-[11px] text-zinc-500">Saves as <code className="font-mono-tabular">ai-novel-project-{activeProject.id}.json</code> in your Drive folder.</div>
+                  <div className="text-[11px] text-zinc-500">Saves as <code className="font-mono-tabular">novel-agent-project-{activeProject.id}.json</code> in your Drive folder.</div>
                 </div>
-                <button
-                  type="button"
-                  disabled={driveBusy}
-                  onClick={() =>
-                    setDriveConfirmAction({
-                      type: 'push-active',
-                      projectId: activeProject.id,
-                      title: activeProject.title,
-                    })
-                  }
-                  className="min-h-[36px] px-3.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white font-medium disabled:opacity-50"
-                >
-                  Sync Active Project to Drive
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={driveBusy}
+                    onClick={() =>
+                      setDriveConfirmAction({
+                        type: 'push-active',
+                        projectId: activeProject.id,
+                        title: activeProject.title,
+                        forceOverwrite: false,
+                      })
+                    }
+                    className="min-h-[36px] px-3.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white font-medium disabled:opacity-50"
+                  >
+                    Sync Active Project to Drive
+                  </button>
+                  <button
+                    type="button"
+                    disabled={driveBusy}
+                    onClick={() =>
+                      setDriveConfirmAction({
+                        type: 'push-active',
+                        projectId: activeProject.id,
+                        title: activeProject.title,
+                        forceOverwrite: true,
+                      })
+                    }
+                    className="min-h-[36px] px-3 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-medium disabled:opacity-50"
+                  >
+                    Force Overwrite Drive
+                  </button>
+                </div>
               </div>
             )}
 
@@ -909,7 +966,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               >
                 <div className="font-semibold text-amber-950 dark:text-amber-200">
                   {driveConfirmAction.type === 'push-active' &&
-                    `Confirm upload/overwrite of "${driveConfirmAction.title}" to Google Drive?`}
+                    `Confirm upload${driveConfirmAction.forceOverwrite ? '/overwrite' : ''} of "${driveConfirmAction.title}" to Google Drive?`}
                   {driveConfirmAction.type === 'pull-remote' &&
                     `Confirm downloading "${driveConfirmAction.title}" from Google Drive into local IndexedDB?`}
                   {driveConfirmAction.type === 'delete-remote' &&
@@ -917,11 +974,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 </div>
                 <div className="text-[11px] text-amber-900 dark:text-amber-300">
                   {driveConfirmAction.type === 'push-active' &&
-                    `This will create or overwrite ai-novel-project-${driveConfirmAction.projectId}.json in your "AI Novel Studio (BYOS)" folder.`}
+                    `This will upload all 12 project data slices to novel-agent-project-${driveConfirmAction.projectId}.json in your "Novel Agent (BYOS)" folder.`}
                   {driveConfirmAction.type === 'pull-remote' &&
-                    `If "${driveConfirmAction.title}" exists locally, its local chapters and Story Guide will be updated from the Drive copy.`}
+                    `If "${driveConfirmAction.title}" exists locally, its local chapters, Story Guide, cast, timeline, world, and notes will be updated from the Drive copy.`}
                   {driveConfirmAction.type === 'delete-remote' &&
-                    `This deletes the remote Drive file ai-novel-project-${driveConfirmAction.projectId}.json. Your local IndexedDB copy is not deleted.`}
+                    `This deletes the remote Drive backup for ${driveConfirmAction.projectId}. Your local IndexedDB copy is not deleted.`}
                 </div>
                 <div className="flex gap-2 justify-end">
                   <button
@@ -1012,7 +1069,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold flex items-center gap-2">
-              <span>🔌</span> AI Novel Studio Universal Connector (Local Bridge)
+              <span>🔌</span> Novel Agent Universal Connector (Local Bridge)
             </h3>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
               Session-scoped local bridge over IndexedDB (requires this browser tab to remain open). For browser-closed remote access, deploy the Cloudflare Worker (<code className="font-mono-tabular">worker/mcpWorker.ts</code>) with optional BYOS storage.
@@ -1214,8 +1271,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             </div>
 
             <div className="pt-2 text-[11px] text-zinc-500 dark:text-zinc-400 space-y-1">
-              <div><strong>Local Bridge API:</strong> <code className="font-mono-tabular bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">window.aiNovelStudioConnector</code> (browser open only)</div>
-              <div><strong>Remote MCP Worker:</strong> Deploy <code className="font-mono-tabular bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">worker/mcpWorker.ts</code> via <code className="font-mono-tabular">wrangler.jsonc</code> for Streamable HTTP (<code className="font-mono-tabular">/mcp</code>) + OAuth 2.1 PKCE.</div>
+              <div><strong>Local Bridge API:</strong> <code className="font-mono-tabular bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">window.novelAgentConnector</code> (browser open only)</div>
+              <div><strong>Remote MCP Worker:</strong> Deploy <code className="font-mono-tabular bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 rounded">worker/mcpWorker.ts</code> via <code className="font-mono-tabular">wrangler.jsonc</code> with Cloudflare KV (<code className="font-mono-tabular">MCP_KV</code>) for Streamable HTTP (<code className="font-mono-tabular">/mcp</code>) + OAuth 2.1 PKCE.</div>
+              <div><strong>A2A Discovery Card:</strong> <code className="font-mono-tabular">{A2AAdapter.getLocalAgentCard().agentId}</code> ({A2AAdapter.getLocalAgentCard().status})</div>
             </div>
           </div>
         )}
@@ -1228,7 +1286,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             <span>🌐</span> External MCP Connectors (Streamable HTTP Client)
           </h3>
           <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-            Connect AI Novel Studio to external MCP servers (<code className="font-mono-tabular">initialize</code> + <code className="font-mono-tabular">Mcp-Session-Id</code> + JSON/SSE) to inspect and run external tools and read resources. Bearer tokens stay in session RAM only.
+            Connect Novel Agent to external MCP servers (<code className="font-mono-tabular">initialize</code> + <code className="font-mono-tabular">Mcp-Session-Id</code> + JSON/SSE) to inspect and run external tools and read resources. Bearer tokens stay in session RAM only.
           </p>
         </div>
 
@@ -1382,6 +1440,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                                       setExtRunnerConnId(c.id);
                                       setExtRunnerTool(t.name);
                                       setExtRunnerArgs('{}');
+                                      setExtRunnerConfirmWrite(false);
                                       setExtRunnerOutput(null);
                                     }}
                                     className="px-2 py-0.5 rounded border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 text-[10px] font-medium"
@@ -1396,57 +1455,73 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                       </div>
                     )}
 
-                    {extRunnerConnId === c.id && extRunnerTool && (
-                      <div className="p-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-indigo-200 dark:border-indigo-800 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-[11px]">Execute Tool: <code className="font-mono-tabular">{extRunnerTool}</code></span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setExtRunnerConnId(null);
-                              setExtRunnerOutput(null);
-                            }}
-                            className="text-[10px] text-zinc-500 hover:underline"
-                          >
-                            Close
-                          </button>
+                    {extRunnerConnId === c.id && extRunnerTool && (() => {
+                      const activeToolDef = c.tools.find((t) => t.name === extRunnerTool);
+                      const isToolWrite = activeToolDef?.annotations?.readOnlyHint === false;
+                      return (
+                        <div className="p-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-indigo-200 dark:border-indigo-800 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-[11px]">Execute Tool: <code className="font-mono-tabular">{extRunnerTool}</code></span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExtRunnerConnId(null);
+                                setExtRunnerConfirmWrite(false);
+                                setExtRunnerOutput(null);
+                              }}
+                              className="text-[10px] text-zinc-500 hover:underline"
+                            >
+                              Close
+                            </button>
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={extRunnerArgs}
+                            onChange={(e) => setExtRunnerArgs(e.target.value)}
+                            placeholder='{"query": "example"}'
+                            className="w-full bg-zinc-50 dark:bg-zinc-950 border border-zinc-300 dark:border-zinc-700 rounded-lg p-2 font-mono-tabular text-[11px]"
+                          />
+                          {isToolWrite && (
+                            <label className="flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg p-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={extRunnerConfirmWrite}
+                                onChange={(e) => setExtRunnerConfirmWrite(e.target.checked)}
+                                className="w-3.5 h-3.5 rounded text-amber-600"
+                              />
+                              <span>Confirm external write/mutating action before sending to remote server.</span>
+                            </label>
+                          )}
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              disabled={extRunnerRunning || (isToolWrite && !extRunnerConfirmWrite)}
+                              onClick={async () => {
+                                setExtRunnerRunning(true);
+                                setExtRunnerOutput(null);
+                                try {
+                                  const parsedArgs = extRunnerArgs.trim() ? JSON.parse(extRunnerArgs) : {};
+                                  const res = await MCPClientService.executeExternalTool(c.id, extRunnerTool, parsedArgs);
+                                  setExtRunnerOutput({ ok: true, text: JSON.stringify(res, null, 2) });
+                                } catch (err: any) {
+                                  setExtRunnerOutput({ ok: false, text: err?.message || 'Tool execution failed.' });
+                                } finally {
+                                  setExtRunnerRunning(false);
+                                }
+                              }}
+                              className="px-3 py-1 rounded-lg bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white text-[11px] font-medium"
+                            >
+                              {extRunnerRunning ? 'Running...' : 'Execute Tool'}
+                            </button>
+                          </div>
+                          {extRunnerOutput && (
+                            <pre className={`p-2 rounded-lg text-[10px] font-mono-tabular overflow-x-auto max-h-40 ${extRunnerOutput.ok ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200' : 'bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'}`}>
+                              {extRunnerOutput.text}
+                            </pre>
+                          )}
                         </div>
-                        <textarea
-                          rows={2}
-                          value={extRunnerArgs}
-                          onChange={(e) => setExtRunnerArgs(e.target.value)}
-                          placeholder='{"query": "example"}'
-                          className="w-full bg-zinc-50 dark:bg-zinc-950 border border-zinc-300 dark:border-zinc-700 rounded-lg p-2 font-mono-tabular text-[11px]"
-                        />
-                        <div className="flex justify-end">
-                          <button
-                            type="button"
-                            disabled={extRunnerRunning}
-                            onClick={async () => {
-                              setExtRunnerRunning(true);
-                              setExtRunnerOutput(null);
-                              try {
-                                const parsedArgs = extRunnerArgs.trim() ? JSON.parse(extRunnerArgs) : {};
-                                const res = await MCPClientService.executeExternalTool(c.id, extRunnerTool, parsedArgs);
-                                setExtRunnerOutput({ ok: true, text: JSON.stringify(res, null, 2) });
-                              } catch (err: any) {
-                                setExtRunnerOutput({ ok: false, text: err?.message || 'Tool execution failed.' });
-                              } finally {
-                                setExtRunnerRunning(false);
-                              }
-                            }}
-                            className="px-3 py-1 rounded-lg bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white text-[11px] font-medium"
-                          >
-                            {extRunnerRunning ? 'Running...' : 'Execute Tool'}
-                          </button>
-                        </div>
-                        {extRunnerOutput && (
-                          <pre className={`p-2 rounded-lg text-[10px] font-mono-tabular overflow-x-auto max-h-40 ${extRunnerOutput.ok ? 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200' : 'bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300'}`}>
-                            {extRunnerOutput.text}
-                          </pre>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })()}
 
                     {c.resources.length > 0 && (
                       <div className="space-y-1.5 pt-1">

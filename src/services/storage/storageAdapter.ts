@@ -1,4 +1,17 @@
-import { Novel, Chapter, StoryBible } from '../../types';
+import {
+  Novel,
+  Chapter,
+  StoryBible,
+  Character,
+  WorldBuildingItem,
+  TimelineEvent,
+  ResearchItem,
+  CanonFact,
+  PlotThread,
+  StyleProfile,
+  Conversation,
+  ProjectFile,
+} from '../../types';
 import { StorageService, createEmptyStoryGuide } from '../../db/storage';
 import { getGoogleDriveAccessToken, clearGoogleDriveAccessToken } from './googleDriveAuth';
 
@@ -83,11 +96,20 @@ export class IndexedDBAdapter implements StorageAdapter {
 
 export interface DriveProjectBundle {
   schemaVersion: 3;
-  format: 'ai-novel-studio-byos-v1';
+  format: 'novel-agent-byos-v1' | 'ai-novel-studio-byos-v1';
   updatedAt: number;
   novel: Novel;
   storyBible: StoryBible;
   chapters: Chapter[];
+  characters?: Character[];
+  world?: WorldBuildingItem[];
+  timeline?: TimelineEvent[];
+  research?: ResearchItem[];
+  canonFacts?: CanonFact[];
+  plotThreads?: PlotThread[];
+  styleProfile?: StyleProfile;
+  conversations?: Conversation[];
+  projectFiles?: ProjectFile[];
 }
 
 export interface DriveFileSummary {
@@ -96,11 +118,22 @@ export interface DriveFileSummary {
   modifiedTime?: string;
   projectId: string;
   title: string;
+  updatedAt?: number;
+}
+
+export interface DriveWriteOptions {
+  expectedRemoteUpdatedAt?: number;
+  forceOverwrite?: boolean;
 }
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
-const BYOS_FOLDER_NAME = 'AI Novel Studio (BYOS)';
+const BYOS_FOLDER_NAME = 'Novel Agent (BYOS)';
+const LEGACY_BYOS_FOLDER_NAME = 'AI Novel Studio (BYOS)';
+
+function escapeDriveQueryLiteral(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
 
 export class GoogleDriveAdapter implements StorageAdapter {
   providerId = 'google-drive' as const;
@@ -157,18 +190,25 @@ export class GoogleDriveAdapter implements StorageAdapter {
   }
 
   private projectFileName(projectId: string): string {
+    return `novel-agent-project-${projectId}.json`;
+  }
+
+  private legacyProjectFileName(projectId: string): string {
     return `ai-novel-project-${projectId}.json`;
   }
 
   async ensureFolderId(): Promise<string> {
     if (this.folderId) return this.folderId;
+    const primary = escapeDriveQueryLiteral(BYOS_FOLDER_NAME);
+    const legacy = escapeDriveQueryLiteral(LEGACY_BYOS_FOLDER_NAME);
     const q = encodeURIComponent(
-      `name = '${BYOS_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
+      `(name = '${primary}' or name = '${legacy}') and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
     );
     const listRes = await this.driveFetch(`${DRIVE_API_BASE}/files?q=${q}&fields=files(id,name)&spaces=drive`);
     const listJson = (await listRes.json()) as { files?: Array<{ id: string; name: string }> };
     if (listJson.files && listJson.files.length > 0) {
-      this.folderId = listJson.files[0].id;
+      const preferred = listJson.files.find((f) => f.name === BYOS_FOLDER_NAME) || listJson.files[0];
+      this.folderId = preferred.id;
       return this.folderId;
     }
 
@@ -186,11 +226,14 @@ export class GoogleDriveAdapter implements StorageAdapter {
   }
 
   private async findProjectFileId(projectId: string): Promise<string | null> {
-    const fileName = this.projectFileName(projectId);
-    const q = encodeURIComponent(`name = '${fileName}' and trashed = false`);
+    const primary = escapeDriveQueryLiteral(this.projectFileName(projectId));
+    const legacy = escapeDriveQueryLiteral(this.legacyProjectFileName(projectId));
+    const q = encodeURIComponent(`(name = '${primary}' or name = '${legacy}') and trashed = false`);
     const res = await this.driveFetch(`${DRIVE_API_BASE}/files?q=${q}&fields=files(id,name,modifiedTime)&spaces=drive`);
     const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
-    return data.files?.[0]?.id || null;
+    const preferred =
+      data.files?.find((f) => f.name === this.projectFileName(projectId)) || data.files?.[0];
+    return preferred?.id || null;
   }
 
   async readProjectBundle(projectId: string): Promise<DriveProjectBundle | null> {
@@ -202,27 +245,49 @@ export class GoogleDriveAdapter implements StorageAdapter {
     return bundle;
   }
 
-  async writeProjectBundle(bundle: DriveProjectBundle): Promise<{ fileId: string }> {
+  async writeProjectBundle(
+    bundle: DriveProjectBundle,
+    options?: DriveWriteOptions
+  ): Promise<{ fileId: string; updatedAt: number }> {
     const existingFileId = await this.findProjectFileId(bundle.novel.id);
+
+    if (
+      existingFileId &&
+      options?.expectedRemoteUpdatedAt !== undefined &&
+      !options?.forceOverwrite
+    ) {
+      const existingRes = await this.driveFetch(`${DRIVE_API_BASE}/files/${existingFileId}?alt=media`);
+      const existingBundle = (await existingRes.json().catch(() => null)) as DriveProjectBundle | null;
+      if (existingBundle && existingBundle.updatedAt > options.expectedRemoteUpdatedAt) {
+        throw new Error(
+          `BYOS_CONFLICT: Google Drive has a newer snapshot (${new Date(existingBundle.updatedAt).toISOString()}) than expected. Pull latest or explicitly overwrite.`
+        );
+      }
+    }
+
+    const updatedAt = Date.now();
     const payload = JSON.stringify({
       ...bundle,
       schemaVersion: 3,
-      format: 'ai-novel-studio-byos-v1',
-      updatedAt: Date.now(),
+      format: 'novel-agent-byos-v1',
+      updatedAt,
     });
 
     if (existingFileId) {
-      const patchRes = await this.driveFetch(`${DRIVE_UPLOAD_BASE}/files/${existingFileId}?uploadType=media&fields=id`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload,
-      });
+      const patchRes = await this.driveFetch(
+        `${DRIVE_UPLOAD_BASE}/files/${existingFileId}?uploadType=media&fields=id`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        }
+      );
       const updated = (await patchRes.json()) as { id?: string };
-      return { fileId: updated.id || existingFileId };
+      return { fileId: updated.id || existingFileId, updatedAt };
     }
 
     const folderId = await this.ensureFolderId();
-    const boundary = `ai_novel_byos_${Date.now()}`;
+    const boundary = `novel_agent_byos_${Date.now()}`;
     const metadata = JSON.stringify({
       name: this.projectFileName(bundle.novel.id),
       mimeType: 'application/json',
@@ -243,11 +308,13 @@ export class GoogleDriveAdapter implements StorageAdapter {
       body: multipartBody,
     });
     const created = (await createRes.json()) as { id: string };
-    return { fileId: created.id };
+    return { fileId: created.id, updatedAt };
   }
 
   async listDriveProjectFiles(): Promise<DriveFileSummary[]> {
-    const q = encodeURIComponent("name contains 'ai-novel-project-' and mimeType = 'application/json' and trashed = false");
+    const q = encodeURIComponent(
+      "(name contains 'novel-agent-project-' or name contains 'ai-novel-project-') and mimeType = 'application/json' and trashed = false"
+    );
     const res = await this.driveFetch(
       `${DRIVE_API_BASE}/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc&spaces=drive`
     );
@@ -266,6 +333,7 @@ export class GoogleDriveAdapter implements StorageAdapter {
           modifiedTime: file.modifiedTime,
           projectId: parsed.novel.id,
           title: parsed.novel.title || file.name,
+          updatedAt: parsed.updatedAt,
         });
       }
     }
@@ -280,7 +348,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
   }
 
   async listProjects(): Promise<Novel[]> {
-    const q = encodeURIComponent("name contains 'ai-novel-project-' and mimeType = 'application/json' and trashed = false");
+    const q = encodeURIComponent(
+      "(name contains 'novel-agent-project-' or name contains 'ai-novel-project-') and mimeType = 'application/json' and trashed = false"
+    );
     const res = await this.driveFetch(`${DRIVE_API_BASE}/files?q=${q}&fields=files(id,name,modifiedTime)&spaces=drive`);
     const data = (await res.json()) as { files?: Array<{ id: string; name: string }> };
     const files = Array.isArray(data.files) ? data.files : [];
@@ -302,8 +372,9 @@ export class GoogleDriveAdapter implements StorageAdapter {
   async saveProject(novel: Novel): Promise<void> {
     const existing = await this.readProjectBundle(novel.id);
     await this.writeProjectBundle({
+      ...(existing || {}),
       schemaVersion: 3,
-      format: 'ai-novel-studio-byos-v1',
+      format: 'novel-agent-byos-v1',
       updatedAt: Date.now(),
       novel,
       storyBible: existing?.storyBible || createEmptyStoryGuide(novel.id),

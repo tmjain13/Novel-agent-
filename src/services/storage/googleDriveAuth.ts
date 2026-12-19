@@ -9,7 +9,7 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../../firebase-applet-config.json';
 
-// Minimum least-privilege Google Drive scope: only files created or opened by AI Novel Studio
+// Minimum least-privilege Google Drive scope: only files created or opened by Novel Agent
 export const GOOGLE_DRIVE_BYOS_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 
 let appInstance: FirebaseApp | null = null;
@@ -86,9 +86,10 @@ export async function disconnectGoogleDriveBYOS(): Promise<void> {
 
   if (tokenToRevoke && typeof fetch === 'function') {
     try {
-      await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(tokenToRevoke)}`, {
+      await fetch('https://oauth2.googleapis.com/revoke', {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: tokenToRevoke }).toString(),
       });
     } catch {
       // Best-effort remote revocation; local RAM token is already cleared

@@ -26,6 +26,7 @@ export interface PendingWriteApproval {
   approvalId: string;
   sessionId: string;
   clientName: string;
+  requestHash: string;
   request: MCPToolRequest;
   previewDiff: {
     before: string;
@@ -37,8 +38,10 @@ export interface PendingWriteApproval {
   status: 'pending' | 'approved' | 'rejected';
 }
 
-const STORAGE_KEY_SESSIONS = 'ai_novel_studio_mcp_sessions';
-const STORAGE_KEY_CONFIG = 'ai_novel_studio_mcp_config';
+const STORAGE_KEY_SESSIONS = 'novel_agent_mcp_sessions';
+const LEGACY_STORAGE_KEY_SESSIONS = 'ai_novel_studio_mcp_sessions';
+const STORAGE_KEY_CONFIG = 'novel_agent_mcp_config';
+const LEGACY_STORAGE_KEY_CONFIG = 'ai_novel_studio_mcp_config';
 
 // Session-only in-memory token store (NEVER written in plaintext to localStorage or IndexedDB)
 const sessionTokenStore = new Map<string, string>();
@@ -56,6 +59,31 @@ export function generateSecureRandomToken(prefix: string, byteLength = 24): stri
     .replace(/\//g, '_')
     .replace(/=+$/, '');
   return `${prefix}${base64url}`;
+}
+
+function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalStringify(v)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalStringify(v)}`).join(',')}}`;
+}
+
+export async function hashMCPToolRequest(request: MCPToolRequest): Promise<string> {
+  const canonical = canonicalStringify({
+    toolName: request.toolName,
+    arguments: request.arguments || {},
+  });
+  const bytes = new TextEncoder().encode(canonical);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -81,7 +109,7 @@ function stripTokenForStorage(session: ConnectorSession): Omit<ConnectorSession,
 export const LocalBridgeService = {
   getConfig(): MCPConfig {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_CONFIG);
+      const raw = localStorage.getItem(STORAGE_KEY_CONFIG) || localStorage.getItem(LEGACY_STORAGE_KEY_CONFIG);
       if (raw) return JSON.parse(raw);
     } catch {}
     return {
@@ -99,7 +127,7 @@ export const LocalBridgeService = {
 
   getSessions(): ConnectorSession[] {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_SESSIONS);
+      const raw = localStorage.getItem(STORAGE_KEY_SESSIONS) || localStorage.getItem(LEGACY_STORAGE_KEY_SESSIONS);
       if (raw) {
         const list: Array<Omit<ConnectorSession, 'token'> & { token?: string }> = JSON.parse(raw);
         const now = Date.now();
@@ -139,7 +167,7 @@ export const LocalBridgeService = {
       scope,
       authorizedProjects: cleanProjects,
       createdAt: now,
-      expiresAt: now + 24 * 60 * 60 * 1000, // 24 hours
+      expiresAt: now + 24 * 60 * 60 * 1000,
       revoked: false,
     };
 
@@ -200,6 +228,11 @@ export const LocalBridgeService = {
       pendingApprovals.delete(approvalId);
       return { success: false, error: 'Approval request has expired.' };
     }
+    const currentHash = await hashMCPToolRequest(entry.request);
+    if (!constantTimeEqual(currentHash, entry.requestHash)) {
+      pendingApprovals.delete(approvalId);
+      return { success: false, error: 'Approval payload hash mismatch.' };
+    }
     entry.status = 'approved';
     await StorageService.ensureInitialized();
     const result = await executeMCPTool(entry.request);
@@ -218,7 +251,7 @@ export const LocalBridgeService = {
   listTools(sessionToken: string): { success: boolean; tools?: typeof MCP_TOOL_DEFINITIONS; error?: string } {
     const config = this.getConfig();
     if (!config.enabled) {
-      return { success: false, error: 'Universal Connector is currently disabled in AI Novel Studio Settings.' };
+      return { success: false, error: 'Universal Connector is currently disabled in Novel Agent Settings.' };
     }
     const session = this.validateToken(sessionToken);
     if (!session) {
@@ -236,7 +269,7 @@ export const LocalBridgeService = {
     if (!config.enabled) {
       return {
         success: false,
-        error: 'Universal Connector is currently disabled in AI Novel Studio Settings.',
+        error: 'Universal Connector is currently disabled in Novel Agent Settings.',
       };
     }
 
@@ -257,9 +290,15 @@ export const LocalBridgeService = {
 
     await StorageService.ensureInitialized();
 
-    // Enforce authorizedProjects isolation
-    const projectId = request.arguments?.projectId;
     const isWildcard = session.authorizedProjects.includes('*');
+    if (request.toolName === 'create_project' && !isWildcard) {
+      return {
+        success: false,
+        error: 'Access denied: create_project requires wildcard (*) project authorization.',
+      };
+    }
+
+    const projectId = request.arguments?.projectId;
     if (projectId && !isWildcard && !session.authorizedProjects.includes(String(projectId))) {
       return {
         success: false,
@@ -267,14 +306,24 @@ export const LocalBridgeService = {
       };
     }
 
-    // Explicit approval gate BEFORE any mutating write operation
     if (config.requireExplicitApprovalForWrite && MCP_MUTATING_WRITE_TOOLS.has(request.toolName)) {
+      const requestHash = await hashMCPToolRequest(request);
       if (request.approvalId) {
         const entry = pendingApprovals.get(request.approvalId);
-        if (entry && entry.status === 'approved' && entry.sessionId === session.sessionId) {
+        if (
+          entry &&
+          entry.status === 'approved' &&
+          entry.sessionId === session.sessionId &&
+          entry.expiresAt > Date.now() &&
+          constantTimeEqual(entry.requestHash, requestHash)
+        ) {
           pendingApprovals.delete(request.approvalId);
           return executeMCPTool(request);
         }
+        return {
+          success: false,
+          error: 'Approval invalid, expired, or request payload modified after approval.',
+        };
       }
       const previewDiff = previewMCPWriteOperation(request);
       const approvalId = generateSecureRandomToken('appr-', 12);
@@ -282,6 +331,7 @@ export const LocalBridgeService = {
         approvalId,
         sessionId: session.sessionId,
         clientName: session.clientName,
+        requestHash,
         request,
         previewDiff,
         createdAt: Date.now(),
@@ -298,7 +348,6 @@ export const LocalBridgeService = {
     }
 
     const res = await executeMCPTool(request);
-    // Filter list_projects / search_projects to authorizedProjects if scoped
     if (res.success && !isWildcard && Array.isArray(res.data)) {
       if (request.toolName === 'list_projects' || request.toolName === 'search_projects') {
         res.data = res.data.filter((item: any) => session.authorizedProjects.includes(item.id));
@@ -308,10 +357,9 @@ export const LocalBridgeService = {
   },
 };
 
-// Expose Local Bridge on window when running in a browser DOM environment
 if (typeof window !== 'undefined') {
-  (window as any).aiNovelStudioConnector = {
-    protocol: 'ai-novel-studio-local-bridge-v1',
+  (window as any).novelAgentConnector = {
+    protocol: 'novel-agent-local-bridge-v1',
     listTools: (token: string) => LocalBridgeService.listTools(token),
     callTool: (token: string, request: MCPToolRequest) => LocalBridgeService.handleRemoteRequest(token, request),
   };

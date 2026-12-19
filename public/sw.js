@@ -1,4 +1,4 @@
-const CACHE_NAME = /* __CACHE_NAME__ */ 'ai-novel-studio-v3-dev';
+const CACHE_NAME = /* __CACHE_NAME__ */ 'novel-agent-v4-dev';
 const ASSETS_TO_CACHE = /* __PRECACHE_ASSETS__ */ [
   '/',
   '/index.html',
@@ -37,7 +37,10 @@ self.addEventListener('activate', (event) => {
       .then((cacheNames) =>
         Promise.all(
           cacheNames.map((cacheName) => {
-            if (cacheName !== CACHE_NAME && cacheName.startsWith('ai-novel-studio-')) {
+            if (
+              cacheName !== CACHE_NAME &&
+              (cacheName.startsWith('novel-agent-') || cacheName.startsWith('ai-novel-studio-'))
+            ) {
               return caches.delete(cacheName);
             }
             return Promise.resolve(false);

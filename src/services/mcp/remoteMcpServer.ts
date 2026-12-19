@@ -7,7 +7,7 @@ import {
   MCPToolResponse,
   previewMCPWriteOperation,
 } from './mcpConnector';
-import { generateSecureRandomToken } from './localBridge';
+import { generateSecureRandomToken, hashMCPToolRequest } from './localBridge';
 import { StorageService } from '../../db/storage';
 
 export interface OAuthPKCESession {
@@ -40,11 +40,14 @@ export interface RemoteServerMetrics {
   freeTierStatus: 'healthy' | 'warning' | 'exhausted';
 }
 
-// In-memory state for OAuth codes, issued access/refresh tokens, and pending remote write approvals
+// Local-testing / reference coordinator in-memory state. Production remote MCP runs in worker/mcpWorker.ts.
 const pendingAuthCodes = new Map<string, OAuthPKCESession>();
 const activeAccessTokens = new Map<string, IssuedOAuthToken>();
 const refreshToAccessIndex = new Map<string, string>();
-const remoteWriteApprovals = new Map<string, { userId: string; request: MCPToolRequest; approved: boolean; expiresAt: number }>();
+const remoteWriteApprovals = new Map<
+  string,
+  { userId: string; requestHash: string; approved: boolean; expiresAt: number }
+>();
 
 export async function computeS256CodeChallenge(codeVerifier: string): Promise<string> {
   const encoder = new TextEncoder();
@@ -71,6 +74,10 @@ function constantTimeCompare(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/**
+ * Local reference coordinator matching Worker OAuth 2.1 PKCE rules.
+ * Production remote requests must go through worker/mcpWorker.ts.
+ */
 export const RemoteMCPServerService = {
   getProtectedResourceMetadata(origin: string) {
     return {
@@ -95,7 +102,7 @@ export const RemoteMCPServerService = {
     };
   },
 
-  // OAuth 2.1 PKCE Authorization Code Generation (S256 mandatory)
+  // OAuth 2.1 PKCE Authorization Code Generation (S256 mandatory; explicit userId & projects required)
   initiateAuth(
     clientId: string,
     codeChallenge: string,
@@ -106,6 +113,12 @@ export const RemoteMCPServerService = {
     if (!clientId || !codeChallenge || !redirectUri) {
       throw new Error('clientId, codeChallenge, and redirectUri are required.');
     }
+    if (!options?.userId) {
+      throw new Error('Authenticated userId is required.');
+    }
+    if (!options?.authorizedProjects || options.authorizedProjects.length === 0) {
+      throw new Error('Explicit authorizedProjects list is required.');
+    }
     if (options?.codeChallengeMethod && options.codeChallengeMethod !== 'S256') {
       throw new Error('OAuth 2.1 requires PKCE code_challenge_method=S256.');
     }
@@ -113,18 +126,17 @@ export const RemoteMCPServerService = {
     const authCode = generateSecureRandomToken('auth_code_', 24);
     pendingAuthCodes.set(authCode, {
       clientId,
-      userId: options?.userId || 'local-user',
+      userId: options.userId,
       codeChallenge,
       codeChallengeMethod: 'S256',
       redirectUri,
       scope,
-      authorizedProjects: options?.authorizedProjects?.length ? options.authorizedProjects : ['*'],
+      authorizedProjects: options.authorizedProjects,
       createdAt: Date.now(),
     });
     return authCode;
   },
 
-  // Exchange auth code for access token using strict SHA-256 PKCE verifier validation
   async exchangeToken(
     authCode: string,
     codeVerifier: string,
@@ -134,11 +146,10 @@ export const RemoteMCPServerService = {
     const record = pendingAuthCodes.get(authCode);
     if (!record) return null;
 
-    // Single-use code consumption
     pendingAuthCodes.delete(authCode);
 
     if (Date.now() - record.createdAt > 10 * 60 * 1000) {
-      return null; // Expired
+      return null;
     }
     if (expectedClientId && record.clientId !== expectedClientId) {
       return null;
@@ -156,7 +167,7 @@ export const RemoteMCPServerService = {
     }
 
     const now = Date.now();
-    const expiresIn = 3600; // 1 hour
+    const expiresIn = 3600;
     const accessToken = generateSecureRandomToken('mcp_at_', 24);
     const refreshToken = generateSecureRandomToken('mcp_rt_', 24);
 
@@ -189,7 +200,6 @@ export const RemoteMCPServerService = {
     const record = activeAccessTokens.get(oldAccess);
     if (!record || record.revoked) return null;
 
-    // Rotate tokens
     activeAccessTokens.delete(oldAccess);
     refreshToAccessIndex.delete(refreshToken);
 
@@ -250,7 +260,6 @@ export const RemoteMCPServerService = {
     return true;
   },
 
-  // Authenticated MCP request handler enforcing OAuth token validity, scopes, project isolation, and write approval
   async handleRemoteStreamRequest(token: string, request: MCPToolRequest): Promise<MCPToolResponse> {
     const tokenRecord = this.validateAccessToken(token);
     if (!tokenRecord) {
@@ -279,18 +288,20 @@ export const RemoteMCPServerService = {
     }
 
     if (MCP_MUTATING_WRITE_TOOLS.has(request.toolName)) {
+      const requestHash = await hashMCPToolRequest(request);
       const approvalEntry = request.approvalId ? remoteWriteApprovals.get(request.approvalId) : undefined;
       if (
         !approvalEntry ||
         !approvalEntry.approved ||
         approvalEntry.userId !== tokenRecord.userId ||
+        approvalEntry.requestHash !== requestHash ||
         approvalEntry.expiresAt <= Date.now()
       ) {
         const previewDiff = previewMCPWriteOperation(request);
         const approvalId = generateSecureRandomToken('rappr_', 12);
         remoteWriteApprovals.set(approvalId, {
           userId: tokenRecord.userId,
-          request,
+          requestHash,
           approved: false,
           expiresAt: Date.now() + 10 * 60 * 1000,
         });
@@ -329,7 +340,6 @@ export const RemoteMCPServerService = {
     remoteWriteApprovals.clear();
   },
 
-  // Free-tier capacity metrics for DAU simulation (Cloudflare Workers Free Tier: 100k req/day, 10ms CPU/req)
   getCapacityMetrics(dauCount: number): RemoteServerMetrics {
     const dailyRequests = dauCount * 4;
     const limit = 100000;

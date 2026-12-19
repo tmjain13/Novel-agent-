@@ -1,6 +1,6 @@
 {
-  "name": "AI Novel Studio",
-  "description": "Lightweight BYOK AI Novel Writing PWA with Planner, Writer, and Editor modes, local-first storage, and offline support.",
+  "name": "Novel Agent",
+  "description": "Lightweight BYOK Novel Agent PWA with Planner, Writer, and Editor modes, local-first storage, MCP connectors, and offline support.",
   "requestFramePermissions": [],
   "majorCapabilities": []
 }

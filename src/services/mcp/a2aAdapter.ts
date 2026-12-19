@@ -4,6 +4,7 @@ export interface A2AAgentCard {
   version: string;
   experimental: boolean;
   status: 'experimental-discovery-only';
+  supportsTaskExecution: false;
   capabilities: string[];
   limitations: string[];
   endpoint: string;
@@ -14,11 +15,12 @@ export const A2AAdapter = {
   getLocalAgentCard(origin = ''): A2AAgentCard {
     const base = origin ? origin.replace(/\/$/, '') : '';
     return {
-      agentId: 'ai-novel-studio-agent-v1',
-      name: 'AI Novel Studio Literary Agent',
+      agentId: 'novel-agent-v1',
+      name: 'Novel Agent Literary Agent',
       version: '1.0.0',
       experimental: true,
       status: 'experimental-discovery-only',
+      supportsTaskExecution: false,
       capabilities: [
         'novel-authoring',
         'continuity-checking',

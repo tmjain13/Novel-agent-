@@ -133,7 +133,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       <div className="px-4 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between shrink-0">
         <div className="min-w-0">
           <div className="font-display font-bold text-base tracking-tight truncate">
-            AI Novel Studio
+            Novel Agent
           </div>
           <div className="text-[11px] text-zinc-500 dark:text-zinc-400">
             Local-First BYOK Workspace

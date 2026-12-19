@@ -1,10 +1,19 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "ai-novel-studio-mcp",
+  "name": "novel-agent-mcp",
   "main": "worker/mcpWorker.ts",
   "compatibility_date": "2025-03-01",
   "workers_dev": true,
+  // Provision a Cloudflare KV namespace before deploying:
+  //   npx wrangler kv namespace create MCP_KV
+  // Then uncomment and replace <YOUR_CLOUDFLARE_KV_NAMESPACE_ID> with the real ID:
+  // "kv_namespaces": [
+  //   { "binding": "MCP_KV", "id": "<YOUR_CLOUDFLARE_KV_NAMESPACE_ID>" }
+  // ],
   "vars": {
-    "ALLOWED_ORIGIN": "https://ainovelstudio.pages.dev"
+    "ALLOWED_ORIGIN": "https://novel-agent.pages.dev",
+    "ALLOWED_ORIGINS": "https://novel-agent.pages.dev",
+    "FIREBASE_PROJECT_ID": "practical-premise-59v0l",
+    "ENABLE_REMOTE_WRITES": "false"
   }
 }

@@ -76,7 +76,7 @@ export default defineConfig(() => {
                 hasher.update(fs.readFileSync(abs));
               }
             }
-            const buildVersion = `ai-novel-studio-v3-${hasher.digest('hex').slice(0, 8)}`;
+            const buildVersion = `novel-agent-v4-${hasher.digest('hex').slice(0, 8)}`;
             const swCode = fs.readFileSync(swPath, 'utf-8');
             const updated = swCode
               .replace(

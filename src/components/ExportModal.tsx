@@ -205,7 +205,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ novel, onClose }) => {
   const handleDownloadJSON = async () => {
     await runExportAction(async () => {
       const jsonStr = await StorageService.exportAllDataAsync();
-      triggerDownload(jsonStr, `ai-novel-studio-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+      triggerDownload(jsonStr, `novel-agent-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
     }, 'Complete studio backup (.json) exported locally.');
   };
 

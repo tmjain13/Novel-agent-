@@ -11,6 +11,13 @@ export interface RemoteNovelSummary {
   updatedAt?: number;
 }
 
+export interface RemoteChapterRevision {
+  id: string;
+  timestamp: number;
+  content: string;
+  summary: string;
+}
+
 export interface RemoteChapterRecord {
   id: string;
   novelId: string;
@@ -19,6 +26,7 @@ export interface RemoteChapterRecord {
   content: string;
   wordCount: number;
   updatedAt: number;
+  revisions?: RemoteChapterRevision[];
 }
 
 export interface RemoteStorageProvider {
@@ -29,10 +37,22 @@ export interface RemoteStorageProvider {
   upsertChapter(userId: string, projectId: string, chapter: RemoteChapterRecord): Promise<RemoteChapterRecord>;
 }
 
+export interface VerifiedFirebaseUser {
+  uid: string;
+  email?: string;
+}
+
 export interface WorkerEnv {
   MCP_KV?: KVNamespaceLike;
   ALLOWED_ORIGIN?: string;
+  ALLOWED_ORIGINS?: string;
+  ALLOWED_REDIRECT_URIS?: string;
+  ALLOWED_CLIENT_IDS?: string;
+  FIREBASE_PROJECT_ID?: string;
+  ENABLE_REMOTE_WRITES?: string;
+  ALLOW_IN_MEMORY_KV_FOR_TESTS?: string;
   STORAGE_PROVIDER?: RemoteStorageProvider;
+  VERIFY_ID_TOKEN?: (idToken: string) => Promise<VerifiedFirebaseUser | null>;
 }
 
 interface AuthCodeRecord {
@@ -43,56 +63,96 @@ interface AuthCodeRecord {
   scope: string;
   userId: string;
   authorizedProjects: string[];
-  driveAccessToken?: string;
+  familyId: string;
   createdAt: number;
 }
 
 interface AccessTokenRecord {
   accessToken: string;
   refreshToken: string;
+  familyId: string;
   clientId: string;
   userId: string;
   scope: string;
   authorizedProjects: string[];
-  driveAccessToken?: string;
   expiresAt: number;
+  revoked: boolean;
+}
+
+interface TokenFamilyRecord {
+  familyId: string;
+  userId: string;
+  clientId: string;
+  activeAccessToken: string;
+  activeRefreshToken: string;
+  sessionIds: string[];
   revoked: boolean;
 }
 
 interface McpSessionRecord {
   sessionId: string;
   userId: string;
+  clientId: string;
+  familyId: string;
   protocolVersion: string;
   createdAt: number;
 }
 
-// Fallback in-memory KV for local Node/Vitest execution when Cloudflare KV binding is absent
+interface RemotePendingApprovalRecord {
+  approvalId: string;
+  userId: string;
+  clientId: string;
+  projectId: string;
+  chapterId: string;
+  title: string;
+  contentHash: string;
+  previewDiff: {
+    before: string;
+    after: string;
+    description: string;
+  };
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+  expiresAt: number;
+}
+
+const VALID_SCOPES = new Set(['mcp:read', 'mcp:write', 'drive:byos']);
+const GOOGLE_SECURE_TOKEN_JWK_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+
+// Explicit test-only KV fallback (NEVER used in production when MCP_KV is missing)
 const fallbackKvMap = new Map<string, { value: string; expiresAt?: number }>();
 
-function getKV(env?: WorkerEnv): KVNamespaceLike {
+let cachedJwks: { keys: Array<JsonWebKey & { kid?: string }>; expiresAt: number } | null = null;
+
+function resolveKV(env?: WorkerEnv): KVNamespaceLike | null {
   if (env?.MCP_KV) return env.MCP_KV;
-  return {
-    async get(key: string) {
-      const entry = fallbackKvMap.get(key);
-      if (!entry) return null;
-      if (entry.expiresAt && entry.expiresAt <= Date.now()) {
+  if (env?.ALLOW_IN_MEMORY_KV_FOR_TESTS === 'true') {
+    return {
+      async get(key: string) {
+        const entry = fallbackKvMap.get(key);
+        if (!entry) return null;
+        if (entry.expiresAt && entry.expiresAt <= Date.now()) {
+          fallbackKvMap.delete(key);
+          return null;
+        }
+        return entry.value;
+      },
+      async put(key: string, value: string, options?: { expirationTtl?: number }) {
+        const expiresAt = options?.expirationTtl ? Date.now() + options.expirationTtl * 1000 : undefined;
+        fallbackKvMap.set(key, { value, expiresAt });
+      },
+      async delete(key: string) {
         fallbackKvMap.delete(key);
-        return null;
-      }
-      return entry.value;
-    },
-    async put(key: string, value: string, options?: { expirationTtl?: number }) {
-      const expiresAt = options?.expirationTtl ? Date.now() + options.expirationTtl * 1000 : undefined;
-      fallbackKvMap.set(key, { value, expiresAt });
-    },
-    async delete(key: string) {
-      fallbackKvMap.delete(key);
-    },
-  };
+      },
+    };
+  }
+  return null;
 }
 
 export function resetWorkerMemoryStateForTests(): void {
   fallbackKvMap.clear();
+  cachedJwks = null;
 }
 
 function randomBase64Url(prefix: string, bytesLen = 24): string {
@@ -112,6 +172,15 @@ async function sha256Base64Url(input: string): Promise<string> {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> {
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
+  const bin = atob(padded);
+  const buf = new ArrayBuffer(bin.length);
+  const out = new Uint8Array(buf);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
 function constantTimeEquals(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -119,15 +188,77 @@ function constantTimeEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function corsHeaders(request: Request, env?: WorkerEnv): Record<string, string> {
-  const origin = request.headers.get('Origin');
-  const allowed = env?.ALLOWED_ORIGIN || origin || '*';
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeDriveLiteral(raw: string): string {
+  return raw.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function getAllowedOrigins(env?: WorkerEnv): Set<string> {
+  const origins = new Set<string>();
+  const combined = [env?.ALLOWED_ORIGINS || '', env?.ALLOWED_ORIGIN || ''].join(',');
+  for (const item of combined.split(',')) {
+    const trimmed = item.trim();
+    if (!trimmed || trimmed === '*') continue;
+    try {
+      origins.add(new URL(trimmed).origin);
+    } catch {
+      // Ignore malformed origin entries
+    }
+  }
+  return origins;
+}
+
+function buildSecurityHeaders(): Record<string, string> {
   return {
-    'Access-Control-Allow-Origin': allowed,
-    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept, Mcp-Session-Id, X-BYOS-Drive-Token',
-    'Access-Control-Expose-Headers': 'Mcp-Session-Id, WWW-Authenticate',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-Frame-Options': 'DENY',
+    'Cache-Control': 'no-store',
   };
+}
+
+function evaluateCors(
+  request: Request,
+  requestOrigin: string,
+  env?: WorkerEnv
+): { allowed: boolean; headers: Record<string, string> } {
+  const originHeader = request.headers.get('Origin');
+  const baseHeaders = buildSecurityHeaders();
+  if (!originHeader) {
+    return { allowed: true, headers: baseHeaders };
+  }
+
+  let parsedOrigin: string;
+  try {
+    parsedOrigin = new URL(originHeader).origin;
+  } catch {
+    return { allowed: false, headers: baseHeaders };
+  }
+
+  const allowlist = getAllowedOrigins(env);
+  if (parsedOrigin === requestOrigin || allowlist.has(parsedOrigin)) {
+    return {
+      allowed: true,
+      headers: {
+        ...baseHeaders,
+        'Access-Control-Allow-Origin': parsedOrigin,
+        Vary: 'Origin',
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type, Accept, Mcp-Session-Id, X-BYOS-Drive-Token',
+        'Access-Control-Expose-Headers': 'Mcp-Session-Id, WWW-Authenticate',
+      },
+    };
+  }
+
+  return { allowed: false, headers: { ...baseHeaders, Vary: 'Origin' } };
 }
 
 function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -135,6 +266,7 @@ function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, 
     status,
     headers: {
       'Content-Type': 'application/json',
+      ...buildSecurityHeaders(),
       ...extraHeaders,
     },
   });
@@ -146,13 +278,166 @@ function sseJsonRpcResponse(payload: unknown, extraHeaders: Record<string, strin
     status: 200,
     headers: {
       'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache',
+      ...buildSecurityHeaders(),
+      'Cache-Control': 'no-cache, no-store',
       ...extraHeaders,
     },
   });
 }
 
-// User-owned Google Drive API v3 BYOS adapter (no permanent server storage; token belongs to end user)
+function isAllowedRedirectUri(rawUri: string, env?: WorkerEnv): boolean {
+  if (!rawUri || rawUri.includes('#')) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUri);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return false;
+  }
+
+  const isLoopback =
+    parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
+  if (parsed.protocol === 'http:' && !isLoopback) {
+    return false;
+  }
+
+  if (env?.ALLOWED_REDIRECT_URIS) {
+    const allowedUris = env.ALLOWED_REDIRECT_URIS.split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (allowedUris.length > 0) {
+      return allowedUris.some((allowed) => rawUri === allowed || rawUri.startsWith(`${allowed}/`));
+    }
+  }
+
+  return true;
+}
+
+async function fetchGoogleJwks(): Promise<Array<JsonWebKey & { kid?: string }>> {
+  if (cachedJwks && cachedJwks.expiresAt > Date.now()) {
+    return cachedJwks.keys;
+  }
+  const res = await fetch(GOOGLE_SECURE_TOKEN_JWK_URL);
+  if (!res.ok) {
+    throw new Error(`Unable to fetch Firebase verification JWKs (${res.status}).`);
+  }
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+  const ttlMs = Math.min(3600, maxAgeMatch ? Number(maxAgeMatch[1]) : 300) * 1000;
+  const body = (await res.json()) as { keys?: Array<JsonWebKey & { kid?: string }> };
+  const keys = Array.isArray(body.keys) ? body.keys : [];
+  cachedJwks = { keys, expiresAt: Date.now() + ttlMs };
+  return keys;
+}
+
+async function verifyFirebaseIdToken(idToken: string, env?: WorkerEnv): Promise<VerifiedFirebaseUser | null> {
+  if (!idToken || typeof idToken !== 'string') return null;
+
+  if (env?.VERIFY_ID_TOKEN) {
+    return env.VERIFY_ID_TOKEN(idToken);
+  }
+
+  const projectId = env?.FIREBASE_PROJECT_ID?.trim();
+  if (!projectId) {
+    return null;
+  }
+
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+
+  try {
+    const headerJson = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[0]))) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payloadJson = JSON.parse(new TextDecoder().decode(base64UrlToBytes(parts[1]))) as {
+      iss?: string;
+      aud?: string;
+      sub?: string;
+      email?: string;
+      exp?: number;
+      iat?: number;
+      auth_time?: number;
+    };
+
+    if (headerJson.alg !== 'RS256' || !headerJson.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      payloadJson.iss !== `https://securetoken.google.com/${projectId}` ||
+      payloadJson.aud !== projectId ||
+      !payloadJson.sub ||
+      typeof payloadJson.sub !== 'string' ||
+      typeof payloadJson.exp !== 'number' ||
+      payloadJson.exp <= nowSec ||
+      (typeof payloadJson.iat === 'number' && payloadJson.iat > nowSec + 300) ||
+      (typeof payloadJson.auth_time === 'number' && payloadJson.auth_time > nowSec + 300)
+    ) {
+      return null;
+    }
+
+    const keys = await fetchGoogleJwks();
+    const matchingKey = keys.find((k) => k.kid === headerJson.kid);
+    if (!matchingKey) return null;
+
+    const cryptoKey = await crypto.subtle.importKey(
+      'jwk',
+      matchingKey,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const sigBytes = base64UrlToBytes(parts[2]);
+    const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
+    if (!valid) return null;
+
+    return {
+      uid: payloadJson.sub,
+      email: typeof payloadJson.email === 'string' ? payloadJson.email : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function authenticateFirebaseBearer(request: Request, env?: WorkerEnv): Promise<VerifiedFirebaseUser | null> {
+  const authHeader = request.headers.get('Authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearer) return null;
+  return verifyFirebaseIdToken(bearer, env);
+}
+
+async function parseRequestParams(request: Request): Promise<Record<string, any>> {
+  const contentType = (request.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('application/x-www-form-urlencoded')) {
+    const text = await request.text();
+    return Object.fromEntries(new URLSearchParams(text).entries());
+  }
+  return request.json().catch(() => ({}));
+}
+
+async function revokeTokenFamily(kv: KVNamespaceLike, familyId: string): Promise<void> {
+  const rawFam = await kv.get(`oauth_fam:${familyId}`);
+  if (!rawFam) return;
+  const fam = JSON.parse(rawFam) as TokenFamilyRecord;
+  fam.revoked = true;
+  if (fam.activeAccessToken) {
+    await kv.delete(`oauth_at:${fam.activeAccessToken}`);
+  }
+  if (fam.activeRefreshToken) {
+    await kv.delete(`oauth_rt:${fam.activeRefreshToken}`);
+    await kv.put(`oauth_rt_used:${fam.activeRefreshToken}`, familyId, { expirationTtl: 86400 });
+  }
+  for (const sid of fam.sessionIds || []) {
+    await kv.delete(`mcp_sess:${sid}`);
+  }
+  await kv.put(`oauth_fam:${familyId}`, JSON.stringify(fam), { expirationTtl: 86400 });
+}
+
+// User-owned Google Drive API v3 BYOS adapter (no permanent server storage; token held only in caller RAM)
 class WorkerGoogleDriveBYOSProvider implements RemoteStorageProvider {
   constructor(private driveToken: string) {}
 
@@ -171,15 +456,27 @@ class WorkerGoogleDriveBYOSProvider implements RemoteStorageProvider {
     return res.json();
   }
 
+  private async findProjectDriveFileId(projectId: string): Promise<string | null> {
+    const newName = escapeDriveLiteral(`novel-agent-project-${projectId}.json`);
+    const legacyName = escapeDriveLiteral(`ai-novel-project-${projectId}.json`);
+    const q = encodeURIComponent(`(name = '${newName}' or name = '${legacyName}') and trashed = false`);
+    const data = await this.fetchDrive(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`);
+    return data.files?.[0]?.id || null;
+  }
+
   async listProjects(): Promise<RemoteNovelSummary[]> {
-    const q = encodeURIComponent("name contains 'ai-novel-project-' and mimeType = 'application/json' and trashed = false");
+    const q = encodeURIComponent(
+      "(name contains 'novel-agent-project-' or name contains 'ai-novel-project-') and mimeType = 'application/json' and trashed = false"
+    );
     const data = await this.fetchDrive(
       `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)`
     );
     const files = Array.isArray(data.files) ? data.files : [];
     const results: RemoteNovelSummary[] = [];
     for (const file of files) {
-      const content = await this.fetchDrive(`https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`).catch(() => null);
+      const content = await this.fetchDrive(`https://www.googleapis.com/drive/v3/files/${file.id}?alt=media`).catch(
+        () => null
+      );
       if (content?.novel?.id) {
         results.push({
           id: content.novel.id,
@@ -198,9 +495,7 @@ class WorkerGoogleDriveBYOSProvider implements RemoteStorageProvider {
   }
 
   async listChapters(_userId: string, projectId: string): Promise<RemoteChapterRecord[]> {
-    const q = encodeURIComponent(`name = 'ai-novel-project-${projectId}.json' and trashed = false`);
-    const data = await this.fetchDrive(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`);
-    const fileId = data.files?.[0]?.id;
+    const fileId = await this.findProjectDriveFileId(projectId);
     if (!fileId) return [];
     const bundle = await this.fetchDrive(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`);
     return Array.isArray(bundle?.chapters) ? bundle.chapters : [];
@@ -212,9 +507,7 @@ class WorkerGoogleDriveBYOSProvider implements RemoteStorageProvider {
   }
 
   async upsertChapter(_userId: string, projectId: string, chapter: RemoteChapterRecord): Promise<RemoteChapterRecord> {
-    const q = encodeURIComponent(`name = 'ai-novel-project-${projectId}.json' and trashed = false`);
-    const data = await this.fetchDrive(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`);
-    const fileId = data.files?.[0]?.id;
+    const fileId = await this.findProjectDriveFileId(projectId);
     if (!fileId) {
       throw new Error(`Project bundle for ${projectId} not found in Google Drive.`);
     }
@@ -224,6 +517,7 @@ class WorkerGoogleDriveBYOSProvider implements RemoteStorageProvider {
     if (idx >= 0) chapters[idx] = chapter;
     else chapters.push(chapter);
     bundle.chapters = chapters;
+    bundle.updatedAt = Date.now();
 
     await this.fetchDrive(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`, {
       method: 'PATCH',
@@ -239,18 +533,21 @@ const REMOTE_TOOL_SCHEMAS = [
     name: 'list_projects',
     description: 'List novel projects stored in the user-authorized BYOS remote storage.',
     readOnly: true,
+    annotations: { readOnlyHint: true },
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'list_chapters',
     description: 'List chapters for an authorized novel project.',
     readOnly: true,
+    annotations: { readOnlyHint: true },
     inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] },
   },
   {
     name: 'get_chapter',
     description: 'Read a chapter from an authorized novel project.',
     readOnly: true,
+    annotations: { readOnlyHint: true },
     inputSchema: {
       type: 'object',
       properties: { projectId: { type: 'string' }, chapterId: { type: 'string' } },
@@ -259,8 +556,10 @@ const REMOTE_TOOL_SCHEMAS = [
   },
   {
     name: 'update_chapter',
-    description: 'Update a chapter in BYOS remote storage (requires mcp:write scope and explicit approved: true).',
+    description:
+      'Propose or apply an owner-approved chapter update in BYOS remote storage (disabled by default; requires ENABLE_REMOTE_WRITES=true, mcp:write scope, and out-of-band SHA-256 bound approval).',
     readOnly: false,
+    annotations: { readOnlyHint: false, destructiveHint: true },
     inputSchema: {
       type: 'object',
       properties: {
@@ -268,7 +567,7 @@ const REMOTE_TOOL_SCHEMAS = [
         chapterId: { type: 'string' },
         title: { type: 'string' },
         content: { type: 'string' },
-        approved: { type: 'boolean' },
+        approvalId: { type: 'string' },
       },
       required: ['projectId', 'chapterId'],
     },
@@ -279,6 +578,10 @@ function hasWriteScope(scope: string): boolean {
   return scope.split(/\s+/).some((s) => s === 'mcp:write' || s === 'read-write');
 }
 
+function isRemoteWritesEnabled(env?: WorkerEnv): boolean {
+  return env?.ENABLE_REMOTE_WRITES === 'true';
+}
+
 function isProjectAuthorized(authorizedProjects: string[], projectId: string): boolean {
   return authorizedProjects.includes('*') || authorizedProjects.includes(projectId);
 }
@@ -287,8 +590,16 @@ export default {
   async fetch(request: Request, env: WorkerEnv = {}): Promise<Response> {
     const url = new URL(request.url);
     const origin = url.origin;
-    const cors = corsHeaders(request, env);
-    const kv = getKV(env);
+    const corsCheck = evaluateCors(request, origin, env);
+    const cors = corsCheck.headers;
+
+    if (!corsCheck.allowed) {
+      return jsonResponse(
+        { error: 'origin_not_allowed', error_description: 'Origin is not permitted by CORS allowlist.' },
+        403,
+        cors
+      );
+    }
 
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: cors });
@@ -331,10 +642,12 @@ export default {
     if (request.method === 'GET' && url.pathname === '/.well-known/agent.json') {
       return jsonResponse(
         {
-          agentId: 'ai-novel-studio-agent-v1',
-          name: 'AI Novel Studio Literary Agent',
+          agentId: 'novel-agent-v1',
+          name: 'Novel Agent Literary Agent',
           version: '1.0.0',
           experimental: true,
+          status: 'experimental-discovery-only',
+          supportsTaskExecution: false,
           capabilities: ['novel-authoring', 'continuity-checking'],
           endpoint: `${origin}/mcp`,
           supportedProtocols: ['mcp-streamable-http', 'json-rpc-2.0'],
@@ -344,60 +657,254 @@ export default {
       );
     }
 
+    const kv = resolveKV(env);
+    if (!kv) {
+      return jsonResponse(
+        {
+          error: 'kv_not_configured',
+          error_description: 'Cloudflare KV binding MCP_KV is required; refusing insecure isolate-local fallback.',
+        },
+        503,
+        cors
+      );
+    }
+
     // OAuth 2.1 PKCE Authorize Endpoint
-    if (url.pathname === '/oauth/authorize' && (request.method === 'GET' || request.method === 'POST')) {
-      let params: Record<string, any> = {};
-      if (request.method === 'GET') {
-        params = Object.fromEntries(url.searchParams.entries());
-      } else {
-        params = await request.json().catch(() => ({}));
-      }
+    if (url.pathname === '/oauth/authorize' && request.method === 'GET') {
+      const clientId = String(url.searchParams.get('client_id') || '').trim();
+      const redirectUri = String(url.searchParams.get('redirect_uri') || '').trim();
+      const codeChallenge = String(url.searchParams.get('code_challenge') || '').trim();
+      const codeChallengeMethod = String(url.searchParams.get('code_challenge_method') || '').trim();
+      const responseType = String(url.searchParams.get('response_type') || 'code').trim();
+      const scope = String(url.searchParams.get('scope') || 'mcp:read').trim();
+      const state = String(url.searchParams.get('state') || '').trim();
 
-      const clientId = String(params.client_id || '');
-      const redirectUri = String(params.redirect_uri || '');
-      const codeChallenge = String(params.code_challenge || '');
-      const codeChallengeMethod = String(params.code_challenge_method || 'S256');
-      const scope = String(params.scope || 'mcp:read');
-      const userId = String(params.user_id || '');
-      const authorizedProjects = Array.isArray(params.authorized_projects)
-        ? params.authorized_projects.map(String)
-        : String(params.authorized_projects || '*').split(',').filter(Boolean);
-      const driveAccessToken = params.drive_access_token ? String(params.drive_access_token) : undefined;
-
-      if (!clientId || !redirectUri || !codeChallenge || !userId) {
-        return jsonResponse({ error: 'invalid_request', error_description: 'client_id, redirect_uri, code_challenge, and user_id are required.' }, 400, cors);
+      if (!clientId || !redirectUri || !codeChallenge || responseType !== 'code') {
+        return jsonResponse(
+          {
+            error: 'invalid_request',
+            error_description: 'client_id, redirect_uri, code_challenge, and response_type=code are required.',
+          },
+          400,
+          cors
+        );
       }
       if (codeChallengeMethod !== 'S256') {
-        return jsonResponse({ error: 'invalid_request', error_description: 'OAuth 2.1 requires code_challenge_method=S256.' }, 400, cors);
+        return jsonResponse(
+          { error: 'invalid_request', error_description: 'OAuth 2.1 requires code_challenge_method=S256.' },
+          400,
+          cors
+        );
+      }
+      if (!isAllowedRedirectUri(redirectUri, env)) {
+        return jsonResponse(
+          { error: 'invalid_redirect_uri', error_description: 'Redirect URI scheme or host is not permitted.' },
+          400,
+          cors
+        );
+      }
+
+      const accept = (request.headers.get('Accept') || '').toLowerCase();
+      if (accept.includes('application/json') && !accept.includes('text/html')) {
+        return jsonResponse(
+          {
+            error: 'authentication_required',
+            error_description: 'Authenticate with Firebase ID token via POST /oauth/authorize to grant consent.',
+          },
+          401,
+          cors
+        );
+      }
+
+      const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Novel Agent — OAuth 2.1 Authorization</title>
+</head>
+<body style="font-family:system-ui,-apple-system,sans-serif;background:#121110;color:#f5f2eb;padding:32px;max-width:640px;margin:0 auto;">
+  <h1 style="margin-bottom:8px;">Novel Agent OAuth 2.1 Consent</h1>
+  <p style="color:#b8b0a4;">Sign in with your Novel Agent Firebase account and submit a verified consent request to authorize this client.</p>
+  <div style="border:1px solid #2e2a25;border-radius:10px;padding:16px;background:#1b1916;">
+    <p><strong>Client ID:</strong> ${escapeHtml(clientId)}</p>
+    <p><strong>Redirect URI:</strong> ${escapeHtml(redirectUri)}</p>
+    <p><strong>Requested Scope:</strong> ${escapeHtml(scope)}</p>
+    <p><strong>State:</strong> ${escapeHtml(state || '(none)')}</p>
+  </div>
+</body>
+</html>`;
+      return new Response(html, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+          ...cors,
+        },
+      });
+    }
+
+    if (url.pathname === '/oauth/authorize' && request.method === 'POST') {
+      const verifiedUser = await authenticateFirebaseBearer(request, env);
+      if (!verifiedUser) {
+        return jsonResponse(
+          {
+            error: 'unauthorized',
+            error_description: 'Valid Firebase Authentication Bearer ID token is required to authorize OAuth access.',
+          },
+          401,
+          cors
+        );
+      }
+
+      const params = await parseRequestParams(request);
+      if (params.user_id && String(params.user_id) !== verifiedUser.uid) {
+        return jsonResponse(
+          {
+            error: 'access_denied',
+            error_description: 'Caller-supplied user_id does not match verified Firebase user identity.',
+          },
+          403,
+          cors
+        );
+      }
+      if (params.drive_access_token) {
+        return jsonResponse(
+          {
+            error: 'invalid_request',
+            error_description: 'Do not send Google Drive tokens to /oauth/authorize; pass X-BYOS-Drive-Token per request.',
+          },
+          400,
+          cors
+        );
+      }
+
+      const clientId = String(params.client_id || '').trim();
+      const redirectUri = String(params.redirect_uri || '').trim();
+      const codeChallenge = String(params.code_challenge || '').trim();
+      const codeChallengeMethod = String(params.code_challenge_method || '').trim();
+      const state = params.state ? String(params.state) : null;
+
+      if (!clientId || !redirectUri || !codeChallenge) {
+        return jsonResponse(
+          { error: 'invalid_request', error_description: 'client_id, redirect_uri, and code_challenge are required.' },
+          400,
+          cors
+        );
+      }
+      if (env.ALLOWED_CLIENT_IDS) {
+        const allowedClients = env.ALLOWED_CLIENT_IDS.split(',').map((c) => c.trim()).filter(Boolean);
+        if (allowedClients.length > 0 && !allowedClients.includes(clientId)) {
+          return jsonResponse({ error: 'unauthorized_client', error_description: 'Client ID is not registered.' }, 400, cors);
+        }
+      }
+      if (codeChallengeMethod !== 'S256' || !/^[A-Za-z0-9\-_]{43,128}$/.test(codeChallenge)) {
+        return jsonResponse(
+          { error: 'invalid_request', error_description: 'OAuth 2.1 requires a valid S256 code_challenge and code_challenge_method=S256.' },
+          400,
+          cors
+        );
+      }
+      if (!isAllowedRedirectUri(redirectUri, env)) {
+        return jsonResponse(
+          { error: 'invalid_redirect_uri', error_description: 'Redirect URI scheme or host is not permitted.' },
+          400,
+          cors
+        );
+      }
+
+      const requestedScopes = String(params.scope || 'mcp:read')
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const invalidScopes = requestedScopes.filter((s) => !VALID_SCOPES.has(s));
+      if (invalidScopes.length > 0) {
+        return jsonResponse(
+          { error: 'invalid_scope', error_description: `Unsupported scope(s): ${invalidScopes.join(', ')}` },
+          400,
+          cors
+        );
+      }
+
+      const finalScopes = Array.from(new Set(requestedScopes.length > 0 ? requestedScopes : ['mcp:read']));
+      if (finalScopes.includes('mcp:write') && params.write_consent_granted !== true) {
+        return jsonResponse(
+          {
+            error: 'invalid_scope',
+            error_description: 'Read-only scope is default; mcp:write requires explicit write_consent_granted=true.',
+          },
+          403,
+          cors
+        );
+      }
+
+      const authorizedProjects = Array.isArray(params.authorized_projects)
+        ? params.authorized_projects.map(String).map((s) => s.trim()).filter(Boolean)
+        : String(params.authorized_projects || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+      if (authorizedProjects.length === 0) {
+        return jsonResponse(
+          {
+            error: 'invalid_request',
+            error_description: 'Explicit authorized_projects list is required; wildcard access is disabled by default.',
+          },
+          400,
+          cors
+        );
+      }
+      if (authorizedProjects.includes('*') && params.allow_all_projects !== true) {
+        return jsonResponse(
+          {
+            error: 'invalid_request',
+            error_description: 'Wildcard project scope (*) requires explicit allow_all_projects=true.',
+          },
+          403,
+          cors
+        );
       }
 
       const code = randomBase64Url('auth_code_', 24);
+      const familyId = randomBase64Url('fam_', 16);
       const record: AuthCodeRecord = {
         code,
         clientId,
         redirectUri,
         codeChallenge,
-        scope,
-        userId,
-        authorizedProjects: authorizedProjects.length ? authorizedProjects : ['*'],
-        driveAccessToken,
+        scope: finalScopes.join(' '),
+        userId: verifiedUser.uid,
+        authorizedProjects,
+        familyId,
         createdAt: Date.now(),
       };
-      await kv.put(`oauth_code:${code}`, JSON.stringify(record), { expirationTtl: 600 });
+      await kv.put(`oauth_code:${code}`, JSON.stringify(record), { expirationTtl: 300 });
 
-      return jsonResponse({ code, state: params.state || null, redirect_uri: redirectUri }, 200, cors);
+      const redirectTarget = new URL(redirectUri);
+      redirectTarget.searchParams.set('code', code);
+      if (state) redirectTarget.searchParams.set('state', state);
+
+      const accept = (request.headers.get('Accept') || '').toLowerCase();
+      if (accept.includes('application/json')) {
+        return jsonResponse(
+          { code, state, redirect_uri: redirectUri, redirect_to: redirectTarget.toString() },
+          200,
+          cors
+        );
+      }
+
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: redirectTarget.toString(),
+          ...cors,
+        },
+      });
     }
 
     // OAuth 2.1 PKCE Token Endpoint
     if (url.pathname === '/oauth/token' && request.method === 'POST') {
-      const contentType = request.headers.get('content-type') || '';
-      let body: Record<string, string> = {};
-      if (contentType.includes('application/x-www-form-urlencoded')) {
-        const formText = await request.text();
-        body = Object.fromEntries(new URLSearchParams(formText).entries());
-      } else {
-        body = await request.json().catch(() => ({}));
-      }
+      const body = await parseRequestParams(request);
 
       if (body.grant_type === 'authorization_code') {
         const code = String(body.code || '');
@@ -412,7 +919,7 @@ export default {
         await kv.delete(`oauth_code:${code}`);
         const record = JSON.parse(raw) as AuthCodeRecord;
 
-        if (Date.now() - record.createdAt > 10 * 60 * 1000) {
+        if (Date.now() - record.createdAt > 5 * 60 * 1000) {
           return jsonResponse({ error: 'invalid_grant', error_description: 'Authorization code expired.' }, 400, cors);
         }
         if (record.clientId !== clientId || record.redirectUri !== redirectUri) {
@@ -432,16 +939,26 @@ export default {
         const tokenRec: AccessTokenRecord = {
           accessToken,
           refreshToken,
+          familyId: record.familyId,
           clientId: record.clientId,
           userId: record.userId,
           scope: record.scope,
           authorizedProjects: record.authorizedProjects,
-          driveAccessToken: record.driveAccessToken,
           expiresAt: Date.now() + expiresIn * 1000,
+          revoked: false,
+        };
+        const familyRec: TokenFamilyRecord = {
+          familyId: record.familyId,
+          userId: record.userId,
+          clientId: record.clientId,
+          activeAccessToken: accessToken,
+          activeRefreshToken: refreshToken,
+          sessionIds: [],
           revoked: false,
         };
         await kv.put(`oauth_at:${accessToken}`, JSON.stringify(tokenRec), { expirationTtl: expiresIn });
         await kv.put(`oauth_rt:${refreshToken}`, accessToken, { expirationTtl: 86400 });
+        await kv.put(`oauth_fam:${record.familyId}`, JSON.stringify(familyRec), { expirationTtl: 86400 });
 
         return jsonResponse(
           {
@@ -458,6 +975,25 @@ export default {
 
       if (body.grant_type === 'refresh_token') {
         const refreshToken = String(body.refresh_token || '');
+        const clientId = String(body.client_id || '');
+        if (!refreshToken) {
+          return jsonResponse({ error: 'invalid_request', error_description: 'refresh_token is required.' }, 400, cors);
+        }
+
+        // Refresh token reuse detection -> revoke entire family
+        const reusedFamilyId = await kv.get(`oauth_rt_used:${refreshToken}`);
+        if (reusedFamilyId) {
+          await revokeTokenFamily(kv, reusedFamilyId);
+          return jsonResponse(
+            {
+              error: 'invalid_grant',
+              error_description: 'Refresh token reuse detected; token family and active sessions have been revoked.',
+            },
+            400,
+            cors
+          );
+        }
+
         const prevAccess = await kv.get(`oauth_rt:${refreshToken}`);
         if (!prevAccess) {
           return jsonResponse({ error: 'invalid_grant', error_description: 'Invalid or revoked refresh token.' }, 400, cors);
@@ -465,12 +1001,22 @@ export default {
         const rawTok = await kv.get(`oauth_at:${prevAccess}`);
         await kv.delete(`oauth_rt:${refreshToken}`);
         await kv.delete(`oauth_at:${prevAccess}`);
+
         if (!rawTok) {
           return jsonResponse({ error: 'invalid_grant', error_description: 'Session expired.' }, 400, cors);
         }
         const oldRec = JSON.parse(rawTok) as AccessTokenRecord;
-        if (oldRec.revoked) {
-          return jsonResponse({ error: 'invalid_grant', error_description: 'Token was revoked.' }, 400, cors);
+        await kv.put(`oauth_rt_used:${refreshToken}`, oldRec.familyId, { expirationTtl: 86400 });
+
+        if (clientId && clientId !== oldRec.clientId) {
+          await revokeTokenFamily(kv, oldRec.familyId);
+          return jsonResponse({ error: 'invalid_grant', error_description: 'Client ID mismatch during refresh.' }, 400, cors);
+        }
+
+        const rawFam = await kv.get(`oauth_fam:${oldRec.familyId}`);
+        const fam = rawFam ? (JSON.parse(rawFam) as TokenFamilyRecord) : null;
+        if (oldRec.revoked || fam?.revoked) {
+          return jsonResponse({ error: 'invalid_grant', error_description: 'Token family was revoked.' }, 400, cors);
         }
 
         const expiresIn = 3600;
@@ -483,6 +1029,11 @@ export default {
           expiresAt: Date.now() + expiresIn * 1000,
           revoked: false,
         };
+        if (fam) {
+          fam.activeAccessToken = accessToken;
+          fam.activeRefreshToken = nextRefresh;
+          await kv.put(`oauth_fam:${oldRec.familyId}`, JSON.stringify(fam), { expirationTtl: 86400 });
+        }
         await kv.put(`oauth_at:${accessToken}`, JSON.stringify(nextRec), { expirationTtl: expiresIn });
         await kv.put(`oauth_rt:${nextRefresh}`, accessToken, { expirationTtl: 86400 });
 
@@ -502,25 +1053,102 @@ export default {
       return jsonResponse({ error: 'unsupported_grant_type' }, 400, cors);
     }
 
-    // RFC 7009 OAuth Token Revocation Endpoint
+    // RFC 7009 OAuth Token Revocation Endpoint (supports form-urlencoded & JSON)
     if (url.pathname === '/oauth/revoke' && request.method === 'POST') {
-      const body = await request.json().catch(() => ({} as Record<string, string>));
+      const body = await parseRequestParams(request);
       const token = String(body.token || '');
       if (token) {
         const rawAt = await kv.get(`oauth_at:${token}`);
         if (rawAt) {
           const rec = JSON.parse(rawAt) as AccessTokenRecord;
-          await kv.delete(`oauth_at:${token}`);
-          await kv.delete(`oauth_rt:${rec.refreshToken}`);
+          await revokeTokenFamily(kv, rec.familyId);
         } else {
           const linkedAt = await kv.get(`oauth_rt:${token}`);
           if (linkedAt) {
-            await kv.delete(`oauth_at:${linkedAt}`);
-            await kv.delete(`oauth_rt:${token}`);
+            const rawLinkedAt = await kv.get(`oauth_at:${linkedAt}`);
+            if (rawLinkedAt) {
+              const rec = JSON.parse(rawLinkedAt) as AccessTokenRecord;
+              await revokeTokenFamily(kv, rec.familyId);
+            } else {
+              await kv.delete(`oauth_at:${linkedAt}`);
+              await kv.delete(`oauth_rt:${token}`);
+            }
           }
         }
       }
       return jsonResponse({ revoked: true }, 200, cors);
+    }
+
+    // Authenticated Out-of-Band Approval Endpoints for Remote Writes
+    if (url.pathname === '/api/approvals' && request.method === 'GET') {
+      const verifiedUser = await authenticateFirebaseBearer(request, env);
+      if (!verifiedUser) {
+        return jsonResponse({ error: 'unauthorized', error_description: 'Firebase ID token required.' }, 401, cors);
+      }
+      const rawList = await kv.get(`user_apprs:${verifiedUser.uid}`);
+      const ids: string[] = rawList ? JSON.parse(rawList) : [];
+      const active: RemotePendingApprovalRecord[] = [];
+      const keptIds: string[] = [];
+      for (const id of ids) {
+        const rawAppr = await kv.get(`remote_appr:${id}`);
+        if (!rawAppr) continue;
+        const appr = JSON.parse(rawAppr) as RemotePendingApprovalRecord;
+        if (appr.userId === verifiedUser.uid && appr.status === 'pending' && appr.expiresAt > Date.now()) {
+          active.push(appr);
+          keptIds.push(id);
+        }
+      }
+      await kv.put(`user_apprs:${verifiedUser.uid}`, JSON.stringify(keptIds), { expirationTtl: 600 });
+      return jsonResponse({ approvals: active }, 200, cors);
+    }
+
+    const apprMatch = /^\/api\/approvals\/([^/]+)\/(approve|reject)$/.exec(url.pathname);
+    if (apprMatch && request.method === 'POST') {
+      const verifiedUser = await authenticateFirebaseBearer(request, env);
+      if (!verifiedUser) {
+        return jsonResponse({ error: 'unauthorized', error_description: 'Firebase ID token required.' }, 401, cors);
+      }
+      const [, approvalId, action] = apprMatch;
+      const rawAppr = await kv.get(`remote_appr:${approvalId}`);
+      if (!rawAppr) {
+        return jsonResponse({ error: 'not_found', error_description: 'Approval request not found or expired.' }, 404, cors);
+      }
+      const appr = JSON.parse(rawAppr) as RemotePendingApprovalRecord;
+      if (appr.userId !== verifiedUser.uid) {
+        return jsonResponse({ error: 'forbidden', error_description: 'Approval belongs to another user.' }, 403, cors);
+      }
+      if (appr.expiresAt <= Date.now()) {
+        await kv.delete(`remote_appr:${approvalId}`);
+        return jsonResponse({ error: 'expired', error_description: 'Approval request expired.' }, 410, cors);
+      }
+
+      if (action === 'reject') {
+        await kv.delete(`remote_appr:${approvalId}`);
+        return jsonResponse({ approvalId, status: 'rejected' }, 200, cors);
+      }
+
+      const body = await parseRequestParams(request);
+      if (body.expectedContentHash && !constantTimeEquals(String(body.expectedContentHash), appr.contentHash)) {
+        return jsonResponse(
+          { error: 'hash_mismatch', error_description: 'Expected contentHash does not match pending approval payload.' },
+          409,
+          cors
+        );
+      }
+
+      appr.status = 'approved';
+      await kv.put(`remote_appr:${approvalId}`, JSON.stringify(appr), { expirationTtl: 300 });
+      return jsonResponse(
+        {
+          approvalId: appr.approvalId,
+          status: 'approved',
+          contentHash: appr.contentHash,
+          projectId: appr.projectId,
+          chapterId: appr.chapterId,
+        },
+        200,
+        cors
+      );
     }
 
     // Streamable HTTP MCP Endpoint (/mcp)
@@ -533,22 +1161,45 @@ export default {
       };
 
       if (!bearer) {
-        return jsonResponse({ jsonrpc: '2.0', error: { code: -32001, message: 'Missing Bearer access token' }, id: null }, 401, wwwAuthHeader);
+        return jsonResponse(
+          { jsonrpc: '2.0', error: { code: -32001, message: 'Missing Bearer access token' }, id: null },
+          401,
+          wwwAuthHeader
+        );
       }
 
       const rawTok = await kv.get(`oauth_at:${bearer}`);
       if (!rawTok) {
-        return jsonResponse({ jsonrpc: '2.0', error: { code: -32001, message: 'Invalid, expired, or revoked access token' }, id: null }, 401, wwwAuthHeader);
+        return jsonResponse(
+          { jsonrpc: '2.0', error: { code: -32001, message: 'Invalid, expired, or revoked access token' }, id: null },
+          401,
+          wwwAuthHeader
+        );
       }
       const tokenRec = JSON.parse(rawTok) as AccessTokenRecord;
-      if (tokenRec.revoked || tokenRec.expiresAt <= Date.now()) {
+      const rawFam = await kv.get(`oauth_fam:${tokenRec.familyId}`);
+      const fam = rawFam ? (JSON.parse(rawFam) as TokenFamilyRecord) : null;
+      if (tokenRec.revoked || fam?.revoked || tokenRec.expiresAt <= Date.now()) {
         await kv.delete(`oauth_at:${bearer}`);
-        return jsonResponse({ jsonrpc: '2.0', error: { code: -32001, message: 'Access token expired or revoked' }, id: null }, 401, wwwAuthHeader);
+        return jsonResponse(
+          { jsonrpc: '2.0', error: { code: -32001, message: 'Access token expired or revoked' }, id: null },
+          401,
+          wwwAuthHeader
+        );
       }
 
       if (request.method === 'DELETE') {
         const sid = request.headers.get('Mcp-Session-Id');
-        if (sid) await kv.delete(`mcp_sess:${sid}`);
+        if (sid) {
+          const rawSess = await kv.get(`mcp_sess:${sid}`);
+          if (rawSess) {
+            const sess = JSON.parse(rawSess) as McpSessionRecord;
+            if (sess.userId !== tokenRec.userId || sess.clientId !== tokenRec.clientId) {
+              return jsonResponse({ error: 'Session does not belong to token client/user.' }, 403, cors);
+            }
+          }
+          await kv.delete(`mcp_sess:${sid}`);
+        }
         return new Response(null, { status: 204, headers: cors });
       }
 
@@ -558,7 +1209,11 @@ export default {
 
       const rpc = await request.json().catch(() => null);
       if (!rpc || rpc.jsonrpc !== '2.0' || typeof rpc.method !== 'string') {
-        return jsonResponse({ jsonrpc: '2.0', id: rpc?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 Request' } }, 400, cors);
+        return jsonResponse(
+          { jsonrpc: '2.0', id: rpc?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 Request' } },
+          400,
+          cors
+        );
       }
 
       const acceptHeader = (request.headers.get('Accept') || '').toLowerCase();
@@ -574,10 +1229,16 @@ export default {
         const session: McpSessionRecord = {
           sessionId,
           userId: tokenRec.userId,
+          clientId: tokenRec.clientId,
+          familyId: tokenRec.familyId,
           protocolVersion: '2025-03-26',
           createdAt: Date.now(),
         };
         await kv.put(`mcp_sess:${sessionId}`, JSON.stringify(session), { expirationTtl: 86400 });
+        if (fam) {
+          fam.sessionIds = Array.from(new Set([...(fam.sessionIds || []), sessionId]));
+          await kv.put(`oauth_fam:${tokenRec.familyId}`, JSON.stringify(fam), { expirationTtl: 86400 });
+        }
         return reply(
           {
             jsonrpc: '2.0',
@@ -585,7 +1246,7 @@ export default {
             result: {
               protocolVersion: '2025-03-26',
               capabilities: { tools: {}, resources: {} },
-              serverInfo: { name: 'AI Novel Studio Remote MCP', version: '1.0.0' },
+              serverInfo: { name: 'Novel Agent Remote MCP', version: '1.0.0' },
             },
           },
           { 'Mcp-Session-Id': sessionId }
@@ -597,7 +1258,7 @@ export default {
         return new Response(null, { status: 202, headers: cors });
       }
 
-      // Enforce initialized Mcp-Session-Id for subsequent stateful MCP requests if provided or required
+      // Enforce initialized Mcp-Session-Id bound to userId + clientId + familyId
       const sessionId = request.headers.get('Mcp-Session-Id');
       if (!sessionId) {
         return reply({
@@ -615,8 +1276,16 @@ export default {
         });
       }
       const session = JSON.parse(rawSession) as McpSessionRecord;
-      if (session.userId !== tokenRec.userId) {
-        return jsonResponse({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32003, message: 'Session user mismatch.' } }, 403, cors);
+      if (
+        session.userId !== tokenRec.userId ||
+        session.clientId !== tokenRec.clientId ||
+        session.familyId !== tokenRec.familyId
+      ) {
+        return jsonResponse(
+          { jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32003, message: 'Session user/client mismatch.' } },
+          403,
+          cors
+        );
       }
 
       if (rpc.method === 'ping') {
@@ -625,20 +1294,20 @@ export default {
 
       // 3. tools/list
       if (rpc.method === 'tools/list') {
-        const allowWrite = hasWriteScope(tokenRec.scope);
+        const allowWrite = hasWriteScope(tokenRec.scope) && isRemoteWritesEnabled(env);
         const tools = REMOTE_TOOL_SCHEMAS.filter((t) => t.readOnly || allowWrite);
         return reply({ jsonrpc: '2.0', id: rpc.id ?? null, result: { tools } }, { 'Mcp-Session-Id': sessionId });
       }
 
-      // Resolve user-bound BYOS storage provider (NEVER browser IndexedDB, NEVER shared owner DB)
-      const driveToken = request.headers.get('X-BYOS-Drive-Token') || tokenRec.driveAccessToken;
+      // Resolve user-bound BYOS storage provider (NEVER browser IndexedDB, NEVER KV-stored Drive tokens)
+      const driveToken = request.headers.get('X-BYOS-Drive-Token');
       const storageProvider: RemoteStorageProvider | null =
         env.STORAGE_PROVIDER || (driveToken ? new WorkerGoogleDriveBYOSProvider(driveToken) : null);
 
       const requireStorage = () => {
         if (!storageProvider) {
           throw new Error(
-            'NO_REMOTE_STORAGE_BOUND: Remote MCP cannot access browser IndexedDB while the browser is closed. Connect your own Google Drive BYOS token to operate remotely.'
+            'NO_REMOTE_STORAGE_BOUND: Remote MCP cannot access browser IndexedDB while the browser is closed. Pass an ephemeral X-BYOS-Drive-Token header for your Google Drive BYOS.'
           );
         }
         return storageProvider;
@@ -658,7 +1327,10 @@ export default {
           }));
           return reply({ jsonrpc: '2.0', id: rpc.id ?? null, result: { resources } }, { 'Mcp-Session-Id': sessionId });
         } catch (err: any) {
-          return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32000, message: err.message } }, { 'Mcp-Session-Id': sessionId });
+          return reply(
+            { jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32000, message: err.message } },
+            { 'Mcp-Session-Id': sessionId }
+          );
         }
       }
 
@@ -696,6 +1368,16 @@ export default {
         if (!schema) {
           return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32601, message: `Unknown tool: ${toolName}` } });
         }
+        if (!schema.readOnly && !isRemoteWritesEnabled(env)) {
+          return reply({
+            jsonrpc: '2.0',
+            id: rpc.id ?? null,
+            error: {
+              code: -32003,
+              message: 'Remote writes are disabled by server policy (ENABLE_REMOTE_WRITES=false).',
+            },
+          });
+        }
         if (!schema.readOnly && !hasWriteScope(tokenRec.scope)) {
           return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32003, message: 'Forbidden: mcp:write scope required.' } });
         }
@@ -722,15 +1404,34 @@ export default {
           }
 
           if (toolName === 'list_chapters') {
+            if (!args.projectId || typeof args.projectId !== 'string') {
+              return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32602, message: 'projectId is required.' } });
+            }
             const chapters = await store.listChapters(tokenRec.userId, String(args.projectId));
             return reply({
               jsonrpc: '2.0',
               id: rpc.id ?? null,
-              result: { content: [{ type: 'text', text: JSON.stringify(chapters.map((c) => ({ id: c.id, chapterNumber: c.chapterNumber, title: c.title, wordCount: c.wordCount }))) }] },
+              result: {
+                content: [
+                  {
+                    type: 'text',
+                    text: JSON.stringify(
+                      chapters.map((c) => ({ id: c.id, chapterNumber: c.chapterNumber, title: c.title, wordCount: c.wordCount }))
+                    ),
+                  },
+                ],
+              },
             });
           }
 
           if (toolName === 'get_chapter') {
+            if (!args.projectId || !args.chapterId) {
+              return reply({
+                jsonrpc: '2.0',
+                id: rpc.id ?? null,
+                error: { code: -32602, message: 'projectId and chapterId are required.' },
+              });
+            }
             const ch = await store.getChapter(tokenRec.userId, String(args.projectId), String(args.chapterId));
             if (!ch) {
               return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Chapter not found.' } });
@@ -743,42 +1444,123 @@ export default {
           }
 
           if (toolName === 'update_chapter') {
-            const existing = await store.getChapter(tokenRec.userId, String(args.projectId), String(args.chapterId));
+            const projectId = String(args.projectId || '');
+            const chapterId = String(args.chapterId || '');
+            if (!projectId || !chapterId) {
+              return reply({
+                jsonrpc: '2.0',
+                id: rpc.id ?? null,
+                error: { code: -32602, message: 'projectId and chapterId are required.' },
+              });
+            }
+            const existing = await store.getChapter(tokenRec.userId, projectId, chapterId);
             if (!existing) {
               return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Chapter not found.' } });
             }
             const nextContent = args.content !== undefined ? String(args.content) : existing.content;
             const nextTitle = args.title !== undefined ? String(args.title) : existing.title;
+            const contentHash = await sha256Base64Url(
+              JSON.stringify({ projectId, chapterId, title: nextTitle, content: nextContent })
+            );
 
-            if (args.approved !== true) {
+            // Out-of-band SHA-256 content-hash-bound approval verification (client approved:true is ignored)
+            if (args.approvalId) {
+              const approvalId = String(args.approvalId);
+              const rawAppr = await kv.get(`remote_appr:${approvalId}`);
+              if (!rawAppr) {
+                return reply({
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  error: { code: -32003, message: 'Approval ID not found or expired.' },
+                });
+              }
+              const appr = JSON.parse(rawAppr) as RemotePendingApprovalRecord;
+              if (
+                appr.status !== 'approved' ||
+                appr.userId !== tokenRec.userId ||
+                appr.clientId !== tokenRec.clientId ||
+                appr.projectId !== projectId ||
+                appr.chapterId !== chapterId ||
+                !constantTimeEquals(appr.contentHash, contentHash) ||
+                appr.expiresAt <= Date.now()
+              ) {
+                return reply({
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  error: {
+                    code: -32003,
+                    message: 'Approval verification failed (unapproved, expired, or payload hash/client mismatch).',
+                  },
+                });
+              }
+              await kv.delete(`remote_appr:${approvalId}`);
+
+              const snapshot: RemoteChapterRevision = {
+                id: `rev-${Date.now()}`,
+                timestamp: Date.now(),
+                content: existing.content,
+                summary: 'Pre-remote-MCP snapshot',
+              };
+              const updated: RemoteChapterRecord = {
+                ...existing,
+                title: nextTitle,
+                content: nextContent,
+                wordCount: nextContent.trim() ? nextContent.trim().split(/\s+/).length : 0,
+                revisions: [snapshot, ...(existing.revisions || [])],
+                updatedAt: Date.now(),
+              };
+              const saved = await store.upsertChapter(tokenRec.userId, projectId, updated);
               return reply({
                 jsonrpc: '2.0',
                 id: rpc.id ?? null,
-                result: {
-                  isError: false,
-                  requiresApproval: true,
-                  previewDiff: {
-                    before: existing.content.slice(0, 200),
-                    after: nextContent.slice(0, 200),
-                    description: `Pending explicit approval (pass approved: true) to update chapter "${nextTitle}".`,
-                  },
-                  content: [{ type: 'text', text: 'Explicit approval required (approved: true) before mutating remote storage.' }],
-                },
+                result: { content: [{ type: 'text', text: JSON.stringify(saved) }], structuredContent: saved },
               });
             }
 
-            const updated: RemoteChapterRecord = {
-              ...existing,
-              title: nextTitle,
-              content: nextContent,
-              wordCount: nextContent.trim() ? nextContent.trim().split(/\s+/).length : 0,
-              updatedAt: Date.now(),
+            const approvalId = randomBase64Url('rappr_', 16);
+            const previewDiff = {
+              before: existing.content.slice(0, 200),
+              after: nextContent.slice(0, 200),
+              description: `Pending authenticated owner approval to update chapter "${nextTitle}".`,
             };
-            const saved = await store.upsertChapter(tokenRec.userId, String(args.projectId), updated);
+            const pendingRec: RemotePendingApprovalRecord = {
+              approvalId,
+              userId: tokenRec.userId,
+              clientId: tokenRec.clientId,
+              projectId,
+              chapterId,
+              title: nextTitle,
+              contentHash,
+              previewDiff,
+              status: 'pending',
+              createdAt: Date.now(),
+              expiresAt: Date.now() + 600 * 1000,
+            };
+            await kv.put(`remote_appr:${approvalId}`, JSON.stringify(pendingRec), { expirationTtl: 600 });
+            const existingIdsRaw = await kv.get(`user_apprs:${tokenRec.userId}`);
+            const existingIds: string[] = existingIdsRaw ? JSON.parse(existingIdsRaw) : [];
+            existingIds.push(approvalId);
+            await kv.put(`user_apprs:${tokenRec.userId}`, JSON.stringify(existingIds.slice(-25)), {
+              expirationTtl: 600,
+            });
+
             return reply({
               jsonrpc: '2.0',
               id: rpc.id ?? null,
-              result: { content: [{ type: 'text', text: JSON.stringify(saved) }], structuredContent: saved },
+              result: {
+                isError: false,
+                requiresApproval: true,
+                approvalId,
+                contentHash,
+                approvalEndpoint: `${origin}/api/approvals/${approvalId}/approve`,
+                previewDiff,
+                content: [
+                  {
+                    type: 'text',
+                    text: `Out-of-band owner approval required (${approvalId}). Approve via Firebase-authenticated POST /api/approvals/${approvalId}/approve before retrying with approvalId.`,
+                  },
+                ],
+              },
             });
           }
         } catch (err: any) {

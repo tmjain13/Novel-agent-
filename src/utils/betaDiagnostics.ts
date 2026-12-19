@@ -152,7 +152,7 @@ export async function collectBetaDiagnosticReport(): Promise<BetaDiagnosticRepor
   }
 
   return {
-    appName: 'AI Novel Studio',
+    appName: 'Novel Agent',
     appVersion: APP_BETA_VERSION,
     generatedAt: new Date().toISOString(),
     storage: {

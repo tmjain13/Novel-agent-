@@ -578,7 +578,7 @@ export async function listProviderModels(
     }
     const extra: Record<string, string> =
       providerId === 'openrouter'
-        ? { 'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://localhost', 'X-Title': 'AI Novel Studio' }
+        ? { 'HTTP-Referer': typeof window !== 'undefined' ? window.location.origin : 'https://localhost', 'X-Title': 'Novel Agent' }
         : {};
     return await discoverOpenAICompatibleModels(targetBase, apiKey, extra, control.signal);
   } catch (err) {
@@ -919,7 +919,7 @@ export async function generateWithProvider(options: GenerateOptions): Promise<Ge
     }
     if (providerId === 'openrouter') {
       headers['HTTP-Referer'] = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
-      headers['X-Title'] = 'AI Novel Studio';
+      headers['X-Title'] = 'Novel Agent';
     }
 
     const useStream = Boolean(onToken);

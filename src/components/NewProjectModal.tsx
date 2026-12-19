@@ -59,7 +59,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
       ref={dialogRef}
       role="dialog"
       aria-modal="true"
-      aria-label={isFirstLaunch ? 'Welcome to AI Novel Studio' : 'Create New Writing Project'}
+      aria-label={isFirstLaunch ? 'Welcome to Novel Agent' : 'Create New Writing Project'}
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl">
@@ -71,7 +71,7 @@ export const NewProjectModal: React.FC<NewProjectModalProps> = ({
             </div>
             <div>
               <h2 className="font-display text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-                {isFirstLaunch ? 'Welcome to AI Novel Studio' : 'Create New Writing Project'}
+                {isFirstLaunch ? 'Welcome to Novel Agent' : 'Create New Writing Project'}
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
                 {isFirstLaunch

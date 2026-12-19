@@ -43,7 +43,8 @@ export interface ExternalMCPExecutionResult {
   [key: string]: unknown;
 }
 
-const STORAGE_KEY_EXTERNAL_CONNECTORS = 'ai_novel_studio_external_mcp_connectors';
+const STORAGE_KEY_EXTERNAL_CONNECTORS = 'novel_agent_external_mcp_connectors';
+const LEGACY_STORAGE_KEY_EXTERNAL_CONNECTORS = 'ai_novel_studio_external_mcp_connectors';
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
 const SUPPORTED_MCP_PROTOCOL_VERSION = '2025-03-26';
 
@@ -157,7 +158,9 @@ async function parseMcpResponse(res: Response, expectedId?: number): Promise<{ r
       const joined = dataLines.join('\n');
       try {
         const parsed = JSON.parse(joined) as JsonRpcResponse;
-        messages.push(parsed);
+        if (parsed && parsed.jsonrpc === '2.0') {
+          messages.push(parsed);
+        }
       } catch {
         // Ignore non-JSON SSE keepalive/comment frames
       }
@@ -166,15 +169,19 @@ async function parseMcpResponse(res: Response, expectedId?: number): Promise<{ r
       (expectedId !== undefined ? messages.find((m) => m.id === expectedId) : undefined) ||
       messages[messages.length - 1];
     if (!matching) {
-      throw new Error('SSE stream completed without a valid JSON-RPC response.');
+      throw new Error('SSE stream completed without a valid JSON-RPC 2.0 response.');
     }
     return { rpc: matching, sessionId };
   }
 
   try {
     const parsed = JSON.parse(rawText) as JsonRpcResponse;
+    if (!parsed || typeof parsed !== 'object' || parsed.jsonrpc !== '2.0') {
+      throw new Error('Response is not a valid JSON-RPC 2.0 envelope.');
+    }
     return { rpc: parsed, sessionId };
-  } catch {
+  } catch (err: any) {
+    if (err?.message?.includes('JSON-RPC 2.0')) throw err;
     throw new Error('Invalid JSON response received from external MCP server.');
   }
 }
@@ -254,7 +261,9 @@ async function sendRpcRequest(
 export const MCPClientService = {
   getConnectors(): ExternalMCPConnection[] {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY_EXTERNAL_CONNECTORS);
+      const raw =
+        localStorage.getItem(STORAGE_KEY_EXTERNAL_CONNECTORS) ||
+        localStorage.getItem(LEGACY_STORAGE_KEY_EXTERNAL_CONNECTORS);
       if (raw) {
         const list = JSON.parse(raw) as ExternalMCPConnection[];
         return list.map((c) => ({
@@ -345,7 +354,7 @@ export const MCPClientService = {
         {
           protocolVersion: SUPPORTED_MCP_PROTOCOL_VERSION,
           capabilities: { roots: { listChanged: false } },
-          clientInfo: { name: 'AI Novel Studio', version: '1.0.0' },
+          clientInfo: { name: 'Novel Agent', version: '1.0.0' },
         },
         {
           id: 1,
@@ -356,7 +365,6 @@ export const MCPClientService = {
       );
 
       if (initRes.error) {
-        // Fallback only when a legacy JSON-RPC server lacks `initialize` (-32601 Method not found)
         if (initRes.error.code === -32601) {
           newConn.protocolVersion = 'stateless-jsonrpc-2.0';
         } else {
@@ -513,9 +521,20 @@ export const MCPClientService = {
   },
 
   disconnect(connectionId: string): void {
+    const connectors = this.getConnectors();
+    const conn = connectors.find((c) => c.id === connectionId);
+    const apiKey = externalSessionCredentials.get(connectionId);
+    if (conn?.sessionId && conn.endpoint && typeof fetch === 'function') {
+      const headers: Record<string, string> = { 'Mcp-Session-Id': conn.sessionId };
+      if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+      try {
+        void Promise.resolve(fetch(conn.endpoint, { method: 'DELETE', headers })).catch(() => {});
+      } catch {
+        // Ignore best-effort cleanup errors
+      }
+    }
     externalSessionCredentials.delete(connectionId);
-    const connectors = this.getConnectors().filter((c) => c.id !== connectionId);
-    this.saveConnectors(connectors);
+    this.saveConnectors(connectors.filter((c) => c.id !== connectionId));
   },
 
   toggleTool(connectionId: string, toolName: string, enabled: boolean): void {
