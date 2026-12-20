@@ -233,11 +233,12 @@ export const LocalBridgeService = {
       pendingApprovals.delete(approvalId);
       return { success: false, error: 'Approval payload hash mismatch.' };
     }
+    if (!pendingApprovals.delete(approvalId)) {
+      return { success: false, error: 'Approval already consumed.' };
+    }
     entry.status = 'approved';
     await StorageService.ensureInitialized();
-    const result = await executeMCPTool(entry.request);
-    pendingApprovals.delete(approvalId);
-    return result;
+    return executeMCPTool(entry.request);
   },
 
   rejectWriteRequest(approvalId: string): void {

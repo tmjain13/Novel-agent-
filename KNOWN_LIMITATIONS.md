@@ -2,13 +2,13 @@
 
 ## 1. Testing & Verification Boundaries in This Environment
 
-The automated suite verifies TypeScript types, Vite bundling, IndexedDB behavior (`fake-indexeddb`), deterministic security rules, and full OAuth/MCP Worker request flows using `mcpWorker.fetch` (`ALLOW_IN_MEMORY_KV_FOR_TESTS=true` + deterministic `VERIFY_ID_TOKEN` RS256 mock). The following external integrations were **NOT TESTED LIVE** against production cloud infrastructure in this workspace:
-- Real Cloudflare Workers runtime + live Cloudflare KV namespace (`MCP_KV`) deployment
-- Live Google Secure Token JWK fetch (`VerifyFirebaseIdToken` RSA network lookup) in Cloudflare Workers
+The automated suite (63 tests across `src/test/novelStudio.test.ts` and `src/test/securityRemediation.test.ts`) verifies TypeScript types, Vite bundling, IndexedDB rollback/atomic transactions (`fake-indexeddb`), WebCrypto RS256 JWT verification with JWK key-rotation cache refresh, deterministic security rules, and full OAuth/MCP Worker flows including `scripts/smoke-test-mcp.mjs` over a real local Node HTTP server (`ALLOW_IN_MEMORY_KV_FOR_TESTS=true` + mocked JWK endpoint). The following external integrations were **NOT TESTED LIVE** against production cloud infrastructure in this workspace:
+- Real Cloudflare Workers runtime + live Cloudflare KV namespace (`MCP_KV`) deployment (`wrangler` CLI is not installed in the workspace)
+- Live Google Secure Token JWK fetch (`VerifyFirebaseIdToken` RSA network lookup) over public internet inside Cloudflare Workers
 - Live browser Google Identity Services OAuth popup + live Google Drive REST API (`drive.file`) upload/download/revocation
 - End-to-end external client pairing with live ChatGPT, Claude Desktop, Cursor, or VS Code MCP hosts
 - Physical Safari/iOS/Android devices and real multi-origin headless browser header evaluation
-- Git repository history (`git` metadata is absent in `/app/applet` — no `.git` directory present)
+- Git push/pull sync against GitHub (`tmjain13/Novel-agent-` was queried read-only via REST API at commit `7d0324e0150e10ec3a18cde732e8ffb78da88f09`; no local `.git` repository exists in `/app/applet`)
 
 ## 2. Architectural & Product Constraints
 

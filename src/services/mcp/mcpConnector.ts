@@ -538,7 +538,12 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
         const chars = StorageService.getCharacters(projectId);
         const index = chars.findIndex((c) => c.id === characterId);
         if (index === -1) return { success: false, error: `Character not found.` };
-        chars[index] = { ...chars[index], ...data };
+        chars[index] = {
+          ...chars[index],
+          ...data,
+          id: chars[index].id,
+          novelId: projectId,
+        };
         await StorageService.saveCharacters(projectId, chars);
         return { success: true, data: chars[index] };
       }

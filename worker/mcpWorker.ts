@@ -106,6 +106,7 @@ interface RemotePendingApprovalRecord {
   chapterId: string;
   title: string;
   contentHash: string;
+  expectedChapterUpdatedAt: number;
   previewDiff: {
     before: string;
     after: string;
@@ -117,6 +118,7 @@ interface RemotePendingApprovalRecord {
 }
 
 const VALID_SCOPES = new Set(['mcp:read', 'mcp:write', 'drive:byos']);
+const SUPPORTED_MCP_VERSIONS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const GOOGLE_SECURE_TOKEN_JWK_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
@@ -125,9 +127,11 @@ const fallbackKvMap = new Map<string, { value: string; expiresAt?: number }>();
 
 let cachedJwks: { keys: Array<JsonWebKey & { kid?: string }>; expiresAt: number } | null = null;
 
-function resolveKV(env?: WorkerEnv): KVNamespaceLike | null {
+function resolveKV(env?: WorkerEnv, requestHostname = ''): KVNamespaceLike | null {
   if (env?.MCP_KV) return env.MCP_KV;
-  if (env?.ALLOW_IN_MEMORY_KV_FOR_TESTS === 'true') {
+  const host = requestHostname.toLowerCase();
+  const isHostedEdge = host.endsWith('.workers.dev') || host.endsWith('.pages.dev');
+  if (!isHostedEdge && env?.ALLOW_IN_MEMORY_KV_FOR_TESTS === 'true') {
     return {
       async get(key: string) {
         const entry = fallbackKvMap.get(key);
@@ -199,6 +203,14 @@ function escapeHtml(raw: string): string {
 
 function escapeDriveLiteral(raw: string): string {
   return raw.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+function scrubSensitiveText(raw: unknown): string {
+  const msg = typeof raw === 'string' ? raw : raw instanceof Error ? raw.message : String(raw || 'Internal error');
+  return msg
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/=]+/gi, 'Bearer [REDACTED]')
+    .replace(/ya29\.[A-Za-z0-9\-_]+/g, '[REDACTED_DRIVE_TOKEN]')
+    .replace(/mcp_(?:at|rt)_[A-Za-z0-9\-_]+/g, '[REDACTED_MCP_TOKEN]');
 }
 
 function getAllowedOrigins(env?: WorkerEnv): Set<string> {
@@ -316,8 +328,8 @@ function isAllowedRedirectUri(rawUri: string, env?: WorkerEnv): boolean {
   return true;
 }
 
-async function fetchGoogleJwks(): Promise<Array<JsonWebKey & { kid?: string }>> {
-  if (cachedJwks && cachedJwks.expiresAt > Date.now()) {
+async function fetchGoogleJwks(forceRefresh = false): Promise<Array<JsonWebKey & { kid?: string }>> {
+  if (!forceRefresh && cachedJwks && cachedJwks.expiresAt > Date.now()) {
     return cachedJwks.keys;
   }
   const res = await fetch(GOOGLE_SECURE_TOKEN_JWK_URL);
@@ -370,6 +382,7 @@ async function verifyFirebaseIdToken(idToken: string, env?: WorkerEnv): Promise<
       payloadJson.aud !== projectId ||
       !payloadJson.sub ||
       typeof payloadJson.sub !== 'string' ||
+      payloadJson.sub.length > 128 ||
       typeof payloadJson.exp !== 'number' ||
       payloadJson.exp <= nowSec ||
       (typeof payloadJson.iat === 'number' && payloadJson.iat > nowSec + 300) ||
@@ -378,8 +391,12 @@ async function verifyFirebaseIdToken(idToken: string, env?: WorkerEnv): Promise<
       return null;
     }
 
-    const keys = await fetchGoogleJwks();
-    const matchingKey = keys.find((k) => k.kid === headerJson.kid);
+    let keys = await fetchGoogleJwks(false);
+    let matchingKey = keys.find((k) => k.kid === headerJson.kid);
+    if (!matchingKey) {
+      keys = await fetchGoogleJwks(true);
+      matchingKey = keys.find((k) => k.kid === headerJson.kid);
+    }
     if (!matchingKey) return null;
 
     const cryptoKey = await crypto.subtle.importKey(
@@ -451,7 +468,7 @@ class WorkerGoogleDriveBYOSProvider implements RemoteStorageProvider {
     });
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
-      throw new Error(`Google Drive API error (${res.status}): ${txt.slice(0, 180)}`);
+      throw new Error(`Google Drive API error (${res.status}): ${scrubSensitiveText(txt).slice(0, 180)}`);
     }
     return res.json();
   }
@@ -517,6 +534,7 @@ class WorkerGoogleDriveBYOSProvider implements RemoteStorageProvider {
     if (idx >= 0) chapters[idx] = chapter;
     else chapters.push(chapter);
     bundle.chapters = chapters;
+    bundle.format = 'novel-agent-byos-v1';
     bundle.updatedAt = Date.now();
 
     await this.fetchDrive(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`, {
@@ -657,7 +675,7 @@ export default {
       );
     }
 
-    const kv = resolveKV(env);
+    const kv = resolveKV(env, url.hostname);
     if (!kv) {
       return jsonResponse(
         {
@@ -1204,7 +1222,7 @@ export default {
       }
 
       if (request.method !== 'POST') {
-        return jsonResponse({ error: 'Method Not Allowed' }, 405, cors);
+        return jsonResponse({ error: 'Method Not Allowed' }, 405, { ...cors, Allow: 'POST, DELETE, OPTIONS' });
       }
 
       const rpc = await request.json().catch(() => null);
@@ -1225,13 +1243,16 @@ export default {
 
       // 1. initialize
       if (rpc.method === 'initialize') {
+        const requestedVersion =
+          typeof rpc.params?.protocolVersion === 'string' ? rpc.params.protocolVersion.trim() : '2025-03-26';
+        const negotiatedVersion = SUPPORTED_MCP_VERSIONS.has(requestedVersion) ? requestedVersion : '2025-03-26';
         const sessionId = randomBase64Url('mcp_sess_', 16);
         const session: McpSessionRecord = {
           sessionId,
           userId: tokenRec.userId,
           clientId: tokenRec.clientId,
           familyId: tokenRec.familyId,
-          protocolVersion: '2025-03-26',
+          protocolVersion: negotiatedVersion,
           createdAt: Date.now(),
         };
         await kv.put(`mcp_sess:${sessionId}`, JSON.stringify(session), { expirationTtl: 86400 });
@@ -1244,7 +1265,7 @@ export default {
             jsonrpc: '2.0',
             id: rpc.id ?? null,
             result: {
-              protocolVersion: '2025-03-26',
+              protocolVersion: negotiatedVersion,
               capabilities: { tools: {}, resources: {} },
               serverInfo: { name: 'Novel Agent Remote MCP', version: '1.0.0' },
             },
@@ -1253,8 +1274,20 @@ export default {
         );
       }
 
-      // 2. notifications/initialized
-      if (rpc.method === 'notifications/initialized') {
+      // 2. JSON-RPC notifications (notifications/initialized, notifications/cancelled, etc.)
+      if (rpc.method.startsWith('notifications/') || rpc.id === undefined) {
+        const notifSessionId = request.headers.get('Mcp-Session-Id');
+        if (notifSessionId) {
+          const rawSess = await kv.get(`mcp_sess:${notifSessionId}`);
+          if (!rawSess) {
+            return jsonResponse({ error: 'Invalid or expired Mcp-Session-Id.' }, 400, cors);
+          }
+          const sess = JSON.parse(rawSess) as McpSessionRecord;
+          if (sess.userId !== tokenRec.userId || sess.clientId !== tokenRec.clientId || sess.familyId !== tokenRec.familyId) {
+            return jsonResponse({ error: 'Session user/client mismatch.' }, 403, cors);
+          }
+          return new Response(null, { status: 202, headers: { ...cors, 'Mcp-Session-Id': notifSessionId } });
+        }
         return new Response(null, { status: 202, headers: cors });
       }
 
@@ -1288,15 +1321,18 @@ export default {
         );
       }
 
+      const sessionReply = (payload: unknown, extraHeaders: Record<string, string> = {}) =>
+        reply(payload, { 'Mcp-Session-Id': sessionId, ...extraHeaders });
+
       if (rpc.method === 'ping') {
-        return reply({ jsonrpc: '2.0', id: rpc.id ?? null, result: {} }, { 'Mcp-Session-Id': sessionId });
+        return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, result: {} });
       }
 
       // 3. tools/list
       if (rpc.method === 'tools/list') {
         const allowWrite = hasWriteScope(tokenRec.scope) && isRemoteWritesEnabled(env);
         const tools = REMOTE_TOOL_SCHEMAS.filter((t) => t.readOnly || allowWrite);
-        return reply({ jsonrpc: '2.0', id: rpc.id ?? null, result: { tools } }, { 'Mcp-Session-Id': sessionId });
+        return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, result: { tools } });
       }
 
       // Resolve user-bound BYOS storage provider (NEVER browser IndexedDB, NEVER KV-stored Drive tokens)
@@ -1325,12 +1361,9 @@ export default {
             name: `${p.title} (Remote BYOS)`,
             mimeType: 'application/json',
           }));
-          return reply({ jsonrpc: '2.0', id: rpc.id ?? null, result: { resources } }, { 'Mcp-Session-Id': sessionId });
+          return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, result: { resources } });
         } catch (err: any) {
-          return reply(
-            { jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32000, message: err.message } },
-            { 'Mcp-Session-Id': sessionId }
-          );
+          return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32000, message: scrubSensitiveText(err) } });
         }
       }
 
@@ -1339,24 +1372,24 @@ export default {
           const uri = String(rpc.params?.uri || '');
           const match = /^novel:\/\/([^/]+)\/overview$/.exec(uri);
           if (!match) {
-            return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32602, message: 'Invalid resource URI.' } });
+            return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32602, message: 'Invalid resource URI.' } });
           }
           const projectId = match[1];
           if (!isProjectAuthorized(tokenRec.authorizedProjects, projectId)) {
-            return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32003, message: 'Project access denied.' } });
+            return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32003, message: 'Project access denied.' } });
           }
           const store = requireStorage();
           const project = await store.getProject(tokenRec.userId, projectId);
           if (!project) {
-            return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Project not found.' } });
+            return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Project not found.' } });
           }
-          return reply({
+          return sessionReply({
             jsonrpc: '2.0',
             id: rpc.id ?? null,
             result: { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(project) }] },
           });
         } catch (err: any) {
-          return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32000, message: err.message } });
+          return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32000, message: scrubSensitiveText(err) } });
         }
       }
 
@@ -1366,10 +1399,10 @@ export default {
         const args = (rpc.params?.arguments || {}) as Record<string, any>;
         const schema = REMOTE_TOOL_SCHEMAS.find((t) => t.name === toolName);
         if (!schema) {
-          return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32601, message: `Unknown tool: ${toolName}` } });
+          return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32601, message: `Unknown tool: ${toolName}` } });
         }
         if (!schema.readOnly && !isRemoteWritesEnabled(env)) {
-          return reply({
+          return sessionReply({
             jsonrpc: '2.0',
             id: rpc.id ?? null,
             error: {
@@ -1379,10 +1412,10 @@ export default {
           });
         }
         if (!schema.readOnly && !hasWriteScope(tokenRec.scope)) {
-          return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32003, message: 'Forbidden: mcp:write scope required.' } });
+          return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32003, message: 'Forbidden: mcp:write scope required.' } });
         }
         if (args.projectId && !isProjectAuthorized(tokenRec.authorizedProjects, String(args.projectId))) {
-          return reply({
+          return sessionReply({
             jsonrpc: '2.0',
             id: rpc.id ?? null,
             error: { code: -32003, message: `Access denied for project ${args.projectId}.` },
@@ -1396,7 +1429,7 @@ export default {
             const projects = (await store.listProjects(tokenRec.userId)).filter((p) =>
               isProjectAuthorized(tokenRec.authorizedProjects, p.id)
             );
-            return reply({
+            return sessionReply({
               jsonrpc: '2.0',
               id: rpc.id ?? null,
               result: { content: [{ type: 'text', text: JSON.stringify(projects) }], structuredContent: { projects } },
@@ -1405,10 +1438,10 @@ export default {
 
           if (toolName === 'list_chapters') {
             if (!args.projectId || typeof args.projectId !== 'string') {
-              return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32602, message: 'projectId is required.' } });
+              return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32602, message: 'projectId is required.' } });
             }
             const chapters = await store.listChapters(tokenRec.userId, String(args.projectId));
-            return reply({
+            return sessionReply({
               jsonrpc: '2.0',
               id: rpc.id ?? null,
               result: {
@@ -1426,7 +1459,7 @@ export default {
 
           if (toolName === 'get_chapter') {
             if (!args.projectId || !args.chapterId) {
-              return reply({
+              return sessionReply({
                 jsonrpc: '2.0',
                 id: rpc.id ?? null,
                 error: { code: -32602, message: 'projectId and chapterId are required.' },
@@ -1434,9 +1467,9 @@ export default {
             }
             const ch = await store.getChapter(tokenRec.userId, String(args.projectId), String(args.chapterId));
             if (!ch) {
-              return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Chapter not found.' } });
+              return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Chapter not found.' } });
             }
-            return reply({
+            return sessionReply({
               jsonrpc: '2.0',
               id: rpc.id ?? null,
               result: { content: [{ type: 'text', text: JSON.stringify(ch) }], structuredContent: ch },
@@ -1447,15 +1480,22 @@ export default {
             const projectId = String(args.projectId || '');
             const chapterId = String(args.chapterId || '');
             if (!projectId || !chapterId) {
-              return reply({
+              return sessionReply({
                 jsonrpc: '2.0',
                 id: rpc.id ?? null,
                 error: { code: -32602, message: 'projectId and chapterId are required.' },
               });
             }
+            if (args.title === undefined && args.content === undefined) {
+              return sessionReply({
+                jsonrpc: '2.0',
+                id: rpc.id ?? null,
+                error: { code: -32602, message: 'At least one of title or content must be provided.' },
+              });
+            }
             const existing = await store.getChapter(tokenRec.userId, projectId, chapterId);
             if (!existing) {
-              return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Chapter not found.' } });
+              return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32004, message: 'Chapter not found.' } });
             }
             const nextContent = args.content !== undefined ? String(args.content) : existing.content;
             const nextTitle = args.title !== undefined ? String(args.title) : existing.title;
@@ -1468,7 +1508,7 @@ export default {
               const approvalId = String(args.approvalId);
               const rawAppr = await kv.get(`remote_appr:${approvalId}`);
               if (!rawAppr) {
-                return reply({
+                return sessionReply({
                   jsonrpc: '2.0',
                   id: rpc.id ?? null,
                   error: { code: -32003, message: 'Approval ID not found or expired.' },
@@ -1484,12 +1524,23 @@ export default {
                 !constantTimeEquals(appr.contentHash, contentHash) ||
                 appr.expiresAt <= Date.now()
               ) {
-                return reply({
+                return sessionReply({
                   jsonrpc: '2.0',
                   id: rpc.id ?? null,
                   error: {
                     code: -32003,
                     message: 'Approval verification failed (unapproved, expired, or payload hash/client mismatch).',
+                  },
+                });
+              }
+              if (existing.updatedAt > appr.expectedChapterUpdatedAt) {
+                await kv.delete(`remote_appr:${approvalId}`);
+                return sessionReply({
+                  jsonrpc: '2.0',
+                  id: rpc.id ?? null,
+                  error: {
+                    code: -32009,
+                    message: 'BYOS_CONFLICT: Chapter was modified after this write approval was issued. Request a fresh approval.',
                   },
                 });
               }
@@ -1510,7 +1561,7 @@ export default {
                 updatedAt: Date.now(),
               };
               const saved = await store.upsertChapter(tokenRec.userId, projectId, updated);
-              return reply({
+              return sessionReply({
                 jsonrpc: '2.0',
                 id: rpc.id ?? null,
                 result: { content: [{ type: 'text', text: JSON.stringify(saved) }], structuredContent: saved },
@@ -1531,6 +1582,7 @@ export default {
               chapterId,
               title: nextTitle,
               contentHash,
+              expectedChapterUpdatedAt: existing.updatedAt || 0,
               previewDiff,
               status: 'pending',
               createdAt: Date.now(),
@@ -1544,7 +1596,7 @@ export default {
               expirationTtl: 600,
             });
 
-            return reply({
+            return sessionReply({
               jsonrpc: '2.0',
               id: rpc.id ?? null,
               result: {
@@ -1564,15 +1616,15 @@ export default {
             });
           }
         } catch (err: any) {
-          return reply({
+          return sessionReply({
             jsonrpc: '2.0',
             id: rpc.id ?? null,
-            result: { isError: true, content: [{ type: 'text', text: err.message }] },
+            result: { isError: true, content: [{ type: 'text', text: scrubSensitiveText(err) }] },
           });
         }
       }
 
-      return reply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32601, message: `Method not found: ${rpc.method}` } });
+      return sessionReply({ jsonrpc: '2.0', id: rpc.id ?? null, error: { code: -32601, message: `Method not found: ${rpc.method}` } });
     }
 
     return jsonResponse({ error: 'Not Found' }, 404, cors);

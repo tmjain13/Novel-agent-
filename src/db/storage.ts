@@ -697,6 +697,134 @@ export const StorageService = {
     }
   },
 
+  async upsertProjectBundle(bundle: {
+    novel: Novel;
+    bible: StoryBible;
+    characters?: Character[];
+    world?: WorldBuildingItem[];
+    research?: ResearchItem[];
+    timeline?: TimelineEvent[];
+    chapters?: Chapter[];
+    canonFacts?: CanonFact[];
+    plotThreads?: PlotThread[];
+    styleProfile?: StyleProfile;
+    projectFiles?: ProjectFile[];
+    conversations?: Conversation[];
+  }): Promise<void> {
+    await this.ensureInitialized();
+    const id = bundle.novel.id;
+    const exists = memoryCache.novels.some((n) => n.id === id);
+    if (!exists) {
+      await this.createProjectBundle({
+        novel: bundle.novel,
+        bible: bundle.bible,
+        characters: bundle.characters || [],
+        world: bundle.world || [],
+        research: bundle.research || [],
+        timeline: bundle.timeline || [],
+        chapters: bundle.chapters || [],
+        canonFacts: bundle.canonFacts || [],
+        plotThreads: bundle.plotThreads || [],
+        styleProfile: bundle.styleProfile,
+        projectFiles: bundle.projectFiles || [],
+        conversations: bundle.conversations || [],
+      });
+      return;
+    }
+
+    const nextCache: MemoryCache = {
+      ...memoryCache,
+      novels: memoryCache.novels.map((n) => (n.id === id ? bundle.novel : n)),
+      storyBibles: { ...memoryCache.storyBibles, [id]: { ...bundle.bible, novelId: id } },
+      characters: {
+        ...memoryCache.characters,
+        [id]: bundle.characters ?? memoryCache.characters[id] ?? [],
+      },
+      world: {
+        ...memoryCache.world,
+        [id]: bundle.world ?? memoryCache.world[id] ?? [],
+      },
+      research: {
+        ...memoryCache.research,
+        [id]: bundle.research ?? memoryCache.research[id] ?? [],
+      },
+      timeline: {
+        ...memoryCache.timeline,
+        [id]: bundle.timeline ?? memoryCache.timeline[id] ?? [],
+      },
+      chapters: {
+        ...memoryCache.chapters,
+        [id]: bundle.chapters ?? memoryCache.chapters[id] ?? [],
+      },
+      conversations: {
+        ...memoryCache.conversations,
+        [id]: bundle.conversations ?? memoryCache.conversations[id] ?? [],
+      },
+      canonFacts: {
+        ...memoryCache.canonFacts,
+        [id]: bundle.canonFacts ?? memoryCache.canonFacts[id] ?? [],
+      },
+      plotThreads: {
+        ...memoryCache.plotThreads,
+        [id]: bundle.plotThreads ?? memoryCache.plotThreads[id] ?? [],
+      },
+      styleProfiles: bundle.styleProfile
+        ? { ...memoryCache.styleProfiles, [id]: { ...bundle.styleProfile, projectId: id } }
+        : memoryCache.styleProfiles,
+      projectFiles: {
+        ...memoryCache.projectFiles,
+        [id]: bundle.projectFiles ?? memoryCache.projectFiles[id] ?? [],
+      },
+    };
+
+    try {
+      const db = await initIndexedDB();
+      const stores = [
+        'novels',
+        'storyBibles',
+        'characters',
+        'world',
+        'research',
+        'timeline',
+        'chapters',
+        'conversations',
+        'canonFacts',
+        'plotThreads',
+        ...(bundle.styleProfile ? ['styleProfiles'] : []),
+        'projectFiles',
+      ] as (typeof ALL_STORES)[number][];
+
+      const tx = db.transaction(stores, 'readwrite');
+      tx.objectStore('novels').put(nextCache.novels, 'all');
+      tx.objectStore('storyBibles').put(nextCache.storyBibles, 'all');
+      tx.objectStore('characters').put(nextCache.characters, 'all');
+      tx.objectStore('world').put(nextCache.world, 'all');
+      tx.objectStore('research').put(nextCache.research, 'all');
+      tx.objectStore('timeline').put(nextCache.timeline, 'all');
+      tx.objectStore('chapters').put(nextCache.chapters, 'all');
+      tx.objectStore('conversations').put(nextCache.conversations, 'all');
+      tx.objectStore('canonFacts').put(nextCache.canonFacts, 'all');
+      tx.objectStore('plotThreads').put(nextCache.plotThreads, 'all');
+      if (bundle.styleProfile) {
+        tx.objectStore('styleProfiles').put(nextCache.styleProfiles, 'all');
+      }
+      tx.objectStore('projectFiles').put(nextCache.projectFiles, 'all');
+
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error('Project sync transaction error'));
+        tx.onabort = () => reject(tx.error || new Error('Project sync transaction aborted'));
+      });
+
+      memoryCache = nextCache;
+      lastStorageError = null;
+    } catch (err) {
+      const msg = formatStorageError(err);
+      lastStorageError = msg;
+      throw new Error(msg);
+    }
+  },
+
   async duplicateProject(sourceId: string): Promise<Novel | null> {
     const src = memoryCache.novels.find((n) => n.id === sourceId);
     if (!src) return null;

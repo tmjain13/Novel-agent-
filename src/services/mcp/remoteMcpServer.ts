@@ -44,6 +44,7 @@ export interface RemoteServerMetrics {
 const pendingAuthCodes = new Map<string, OAuthPKCESession>();
 const activeAccessTokens = new Map<string, IssuedOAuthToken>();
 const refreshToAccessIndex = new Map<string, string>();
+const usedRefreshTokens = new Map<string, { userId: string; clientId: string }>();
 const remoteWriteApprovals = new Map<
   string,
   { userId: string; requestHash: string; approved: boolean; expiresAt: number }
@@ -195,6 +196,18 @@ export const RemoteMCPServerService = {
   },
 
   refreshAccessToken(refreshToken: string): { accessToken: string; refreshToken: string; expiresIn: number } | null {
+    const reusedMeta = usedRefreshTokens.get(refreshToken);
+    if (reusedMeta) {
+      for (const [at, tok] of activeAccessTokens.entries()) {
+        if (tok.userId === reusedMeta.userId && tok.clientId === reusedMeta.clientId) {
+          tok.revoked = true;
+          activeAccessTokens.delete(at);
+          refreshToAccessIndex.delete(tok.refreshToken);
+        }
+      }
+      return null;
+    }
+
     const oldAccess = refreshToAccessIndex.get(refreshToken);
     if (!oldAccess) return null;
     const record = activeAccessTokens.get(oldAccess);
@@ -202,6 +215,7 @@ export const RemoteMCPServerService = {
 
     activeAccessTokens.delete(oldAccess);
     refreshToAccessIndex.delete(refreshToken);
+    usedRefreshTokens.set(refreshToken, { userId: record.userId, clientId: record.clientId });
 
     const now = Date.now();
     const expiresIn = 3600;
@@ -280,6 +294,12 @@ export const RemoteMCPServerService = {
 
     const projectId = request.arguments?.projectId;
     const isWildcard = tokenRecord.authorizedProjects.includes('*');
+    if (request.toolName === 'create_project' && !isWildcard) {
+      return {
+        success: false,
+        error: 'Access denied: create_project requires wildcard (*) project authorization.',
+      };
+    }
     if (projectId && !isWildcard && !tokenRecord.authorizedProjects.includes(String(projectId))) {
       return {
         success: false,
@@ -337,6 +357,7 @@ export const RemoteMCPServerService = {
     pendingAuthCodes.clear();
     activeAccessTokens.clear();
     refreshToAccessIndex.clear();
+    usedRefreshTokens.clear();
     remoteWriteApprovals.clear();
   },
 

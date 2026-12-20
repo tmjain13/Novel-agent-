@@ -217,39 +217,22 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       } else if (action.type === 'pull-remote') {
         const bundle = await adapter.readProjectBundle(action.projectId);
         if (!bundle) throw new Error('Project file could not be read from Google Drive.');
-        const existingLocal = StorageService.getNovels().some((n) => n.id === bundle.novel.id);
-        if (existingLocal) {
-          const all = StorageService.getNovels().map((n) => (n.id === bundle.novel.id ? bundle.novel : n));
-          await StorageService.saveNovels(all);
-          await StorageService.saveStoryBible(bundle.storyBible);
-          await StorageService.saveChapters(bundle.novel.id, bundle.chapters || []);
-          if (Array.isArray(bundle.characters)) await StorageService.saveCharacters(bundle.novel.id, bundle.characters);
-          if (Array.isArray(bundle.world)) await StorageService.saveWorld(bundle.novel.id, bundle.world);
-          if (Array.isArray(bundle.timeline)) await StorageService.saveTimeline(bundle.novel.id, bundle.timeline);
-          if (Array.isArray(bundle.research)) await StorageService.saveResearch(bundle.novel.id, bundle.research);
-          if (Array.isArray(bundle.canonFacts)) await StorageService.saveCanonFacts(bundle.novel.id, bundle.canonFacts);
-          if (Array.isArray(bundle.plotThreads)) await StorageService.savePlotThreads(bundle.novel.id, bundle.plotThreads);
-          if (bundle.styleProfile) await StorageService.saveStyleProfile(bundle.styleProfile);
-          if (Array.isArray(bundle.conversations)) await StorageService.saveConversations(bundle.novel.id, bundle.conversations);
-          if (Array.isArray(bundle.projectFiles)) await StorageService.saveProjectFiles(bundle.novel.id, bundle.projectFiles);
-        } else {
-          await StorageService.createProjectBundle({
-            novel: bundle.novel,
-            bible: bundle.storyBible,
-            characters: bundle.characters || [],
-            world: bundle.world || [],
-            research: bundle.research || [],
-            timeline: bundle.timeline || [],
-            chapters: bundle.chapters || [],
-            canonFacts: bundle.canonFacts || [],
-            plotThreads: bundle.plotThreads || [],
-            styleProfile: bundle.styleProfile,
-            conversations: bundle.conversations || [],
-            projectFiles: bundle.projectFiles || [],
-          });
-        }
+        await StorageService.upsertProjectBundle({
+          novel: bundle.novel,
+          bible: bundle.storyBible,
+          characters: bundle.characters,
+          world: bundle.world,
+          research: bundle.research,
+          timeline: bundle.timeline,
+          chapters: bundle.chapters || [],
+          canonFacts: bundle.canonFacts,
+          plotThreads: bundle.plotThreads,
+          styleProfile: bundle.styleProfile,
+          conversations: bundle.conversations,
+          projectFiles: bundle.projectFiles,
+        });
         onRefreshNovels();
-        setDriveStatus({ ok: true, text: `Pulled "${bundle.novel.title}" (${bundle.chapters.length} chapters) into local IndexedDB.` });
+        setDriveStatus({ ok: true, text: `Pulled "${bundle.novel.title}" (${(bundle.chapters || []).length} chapters) atomically into local IndexedDB.` });
       } else if (action.type === 'delete-remote') {
         await adapter.deleteProjectFile(action.projectId);
         await refreshDriveFiles();

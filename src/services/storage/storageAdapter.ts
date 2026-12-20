@@ -184,7 +184,8 @@ export class GoogleDriveAdapter implements StorageAdapter {
     }
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`Google Drive API error (${res.status}): ${errBody.slice(0, 200) || res.statusText}`);
+      const scrubbed = errBody.replace(/ya29\.[A-Za-z0-9\-_]+/g, '[REDACTED_TOKEN]');
+      throw new Error(`Google Drive API error (${res.status}): ${scrubbed.slice(0, 200) || res.statusText}`);
     }
     return res;
   }
@@ -240,8 +241,10 @@ export class GoogleDriveAdapter implements StorageAdapter {
     const fileId = await this.findProjectFileId(projectId);
     if (!fileId) return null;
     const res = await this.driveFetch(`${DRIVE_API_BASE}/files/${fileId}?alt=media`);
-    const bundle = (await res.json()) as DriveProjectBundle;
-    if (!bundle?.novel?.id) return null;
+    const bundle = (await res.json().catch(() => null)) as DriveProjectBundle | null;
+    if (!bundle || typeof bundle !== 'object' || !bundle.novel?.id || !bundle.storyBible) {
+      return null;
+    }
     return bundle;
   }
 

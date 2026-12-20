@@ -2,9 +2,12 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import fs from 'fs';
 import path from 'path';
+import http from 'http';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 
 import mcpWorker, { resetWorkerMemoryStateForTests, RemoteStorageProvider } from '../../worker/mcpWorker';
-import { computeS256CodeChallenge } from '../services/mcp/remoteMcpServer';
+import { computeS256CodeChallenge, RemoteMCPServerService } from '../services/mcp/remoteMcpServer';
 import { LocalBridgeService } from '../services/mcp/localBridge';
 import { executeMCPTool } from '../services/mcp/mcpConnector';
 import { StorageService, resetStorageStateForTests } from '../db/storage';
@@ -676,5 +679,372 @@ describe('Novel Agent — Security Remediation & Regression Suite', () => {
     expect(headersFile).toContain("frame-ancestors 'none'");
     expect(headersFile).not.toContain('unsafe-eval');
     expect(headersFile).toContain('X-Content-Type-Options: nosniff');
+  });
+
+  it('S9. Atomic 12-slice Drive pull upsertProjectBundle rolls back cleanly on IndexedDB failure, pins character IDs, and prevents double approval execution', async () => {
+    await StorageService.ensureInitialized();
+    const blankPack = STARTER_PACKS.find((p) => p.id === 'blank')!;
+    const initial = createRecordsFromStarterPack(blankPack, 'sync-atomic-1', 'Initial Title', 'Mystery', 'English');
+    await StorageService.createProjectBundle(initial);
+
+    // Full 12-slice atomic upsert
+    await StorageService.upsertProjectBundle({
+      novel: { ...initial.novel, title: 'Synced Title', updatedAt: 2000 },
+      bible: { ...initial.bible, premise: 'Updated premise' },
+      characters: [
+        {
+          id: 'char-1',
+          novelId: 'sync-atomic-1',
+          name: 'Mira',
+          role: 'Protagonist',
+          age: '29',
+          appearance: '',
+          personality: '',
+          motivation: '',
+          background: '',
+          relationships: '',
+          arc: '',
+          secrets: '',
+          notes: '',
+        },
+      ],
+      world: [{ id: 'w1', novelId: 'sync-atomic-1', name: 'Harbor', category: 'Location', description: 'Foggy dock', significance: 'Opening setting' }],
+      timeline: [{ id: 't1', novelId: 'sync-atomic-1', actOrPhase: 'Act I', title: 'Docking', description: '', chronologyOrder: 1, charactersInvolved: [] }],
+      research: [{ id: 'r1', novelId: 'sync-atomic-1', question: 'When is high tide?', findings: 'Midnight', sourceTitle: 'Ocean Almanac', sourceUrl: '', author: '', publicationDate: '', notes: 'High tide', verified: true }],
+      chapters: [{ ...initial.chapters[0], content: 'Synced chapter body' }],
+      canonFacts: [{ id: 'cf-1', projectId: 'sync-atomic-1', category: 'Fact', statement: 'No magic.', sourceChapterId: 'c1', locked: true, createdAt: 100 }],
+      plotThreads: [{ id: 'pt-1', projectId: 'sync-atomic-1', title: 'Missing key', type: 'mystery', status: 'open', description: 'Find brass key' }],
+      styleProfile: { projectId: 'sync-atomic-1', sampleExcerpt: '', sentenceLength: 'short', vocabulary: 'crisp', narrativeVoice: '1st person', dialogueStyle: 'natural', tone: 'Noir', descriptionDensity: 'lean', pacing: 'brisk', customNotes: '' },
+      conversations: [{ id: 'conv-1', projectId: 'sync-atomic-1', title: 'Brainstorm', mode: 'planner', messages: [], createdAt: 100, updatedAt: 200 }],
+      projectFiles: [{ id: 'pf-1', projectId: 'sync-atomic-1', name: 'map.txt', mimeType: 'text/plain', size: 10, content: 'N->S', createdAt: 100 }],
+    });
+
+    expect(StorageService.getNovels().find((n) => n.id === 'sync-atomic-1')?.title).toBe('Synced Title');
+    expect(StorageService.getProjectFiles('sync-atomic-1')).toHaveLength(1);
+    expect(StorageService.getConversations('sync-atomic-1')).toHaveLength(1);
+    expect(StorageService.getStyleProfile('sync-atomic-1')?.tone).toBe('Noir');
+
+    // Atomic rollback if IndexedDB transaction fails mid-flight (novel title & chapters remain untouched)
+    const origTx = IDBDatabase.prototype.transaction;
+    const txSpy = vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementationOnce(function (this: IDBDatabase, ...args: any[]) {
+      const tx = origTx.apply(this, args as any);
+      const origObjectStore = tx.objectStore.bind(tx);
+      tx.objectStore = ((name: string) => {
+        if (name === 'chapters') {
+          tx.abort();
+        }
+        return origObjectStore(name);
+      }) as typeof tx.objectStore;
+      return tx;
+    });
+    await expect(
+      StorageService.upsertProjectBundle({
+        novel: { ...initial.novel, title: 'CORRUPTED_PARTIAL_TITLE' },
+        bible: { ...initial.bible, premise: 'Corrupted' },
+        chapters: [],
+      })
+    ).rejects.toThrow();
+    txSpy.mockRestore();
+    expect(StorageService.getNovels().find((n) => n.id === 'sync-atomic-1')?.title).toBe('Synced Title');
+    expect(StorageService.getChapters('sync-atomic-1')[0].content).toBe('Synced chapter body');
+
+    // mcpConnector update_character pins id and novelId
+    const charUpdate = await executeMCPTool({
+      toolName: 'update_character',
+      arguments: {
+        projectId: 'sync-atomic-1',
+        characterId: 'char-1',
+        data: { id: 'evil-id', novelId: 'other-novel', role: 'Antagonist' },
+      },
+    });
+    expect(charUpdate.success).toBe(true);
+    expect(charUpdate.data.id).toBe('char-1');
+    expect(charUpdate.data.novelId).toBe('sync-atomic-1');
+    expect(charUpdate.data.role).toBe('Antagonist');
+
+    // Concurrent LocalBridgeService.approveWriteRequest consumes approval only once
+    LocalBridgeService.revokeAllSessions();
+    LocalBridgeService.saveConfig({ enabled: true, requireExplicitApprovalForWrite: true, defaultScope: 'read-write' });
+    const sess = LocalBridgeService.createSession('Atomic Client', 'read-write', ['sync-atomic-1']);
+    const pending = await LocalBridgeService.handleRemoteRequest(sess.token, {
+      toolName: 'create_chapter',
+      arguments: { projectId: 'sync-atomic-1', title: 'Once Only', content: 'Text' },
+    });
+    const [r1, r2] = await Promise.all([
+      LocalBridgeService.approveWriteRequest(pending.approvalId!),
+      LocalBridgeService.approveWriteRequest(pending.approvalId!),
+    ]);
+    expect([r1.success, r2.success].filter(Boolean)).toHaveLength(1);
+
+    // RemoteMCPServerService enforces create_project wildcard & refresh reuse family revocation
+    RemoteMCPServerService.resetForTests();
+    const verifier = 'remote_mcp_pkce_verifier_secret_value_longer_than_43_chars_v2';
+    const challenge = await computeS256CodeChallenge(verifier);
+    const code = RemoteMCPServerService.initiateAuth('c-ref', challenge, 'https://client.test/cb', 'read-write', {
+      userId: 'u1',
+      authorizedProjects: ['sync-atomic-1'],
+    });
+    const tok = await RemoteMCPServerService.exchangeToken(code, verifier, 'c-ref', 'https://client.test/cb');
+    const deniedCreate = await RemoteMCPServerService.handleRemoteStreamRequest(tok!.accessToken, {
+      toolName: 'create_project',
+      arguments: { title: 'Blocked' },
+    });
+    expect(deniedCreate.success).toBe(false);
+    const rotated = RemoteMCPServerService.refreshAccessToken(tok!.refreshToken);
+    expect(rotated).not.toBeNull();
+    // Replaying old refresh token revokes rotated access token
+    expect(RemoteMCPServerService.refreshAccessToken(tok!.refreshToken)).toBeNull();
+    expect(RemoteMCPServerService.validateAccessToken(rotated!.accessToken)).toBeNull();
+  });
+
+  it('S10. Worker blocks test KV flag on .workers.dev, negotiates MCP protocolVersion, handles JWK key rotation, and enforces update_chapter conflict checks', async () => {
+    // 1. Edge host blocks ALLOW_IN_MEMORY_KV_FOR_TESTS
+    const edgeKvBlock = await mcpWorker.fetch(
+      new Request('https://novel-agent-mcp.example.workers.dev/oauth/authorize', { method: 'POST' }),
+      { ALLOW_IN_MEMORY_KV_FOR_TESTS: 'true' }
+    );
+    expect(edgeKvBlock.status).toBe(503);
+
+    // 2. Real RS256 Firebase JWT verification + JWK rotation cache refresh
+    const kp1 = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const kp2 = await crypto.subtle.generateKey(
+      { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const jwk1 = { ...(await crypto.subtle.exportKey('jwk', kp1.publicKey)), kid: 'kid-old' };
+    const jwk2 = { ...(await crypto.subtle.exportKey('jwk', kp2.publicKey)), kid: 'kid-rotated' };
+
+    const signJwt = async (kid: string, privKey: CryptoKey, sub: string) => {
+      const b64u = (obj: unknown) =>
+        Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const now = Math.floor(Date.now() / 1000);
+      const h = b64u({ alg: 'RS256', kid });
+      const p = b64u({
+        iss: 'https://securetoken.google.com/practical-premise-59v0l',
+        aud: 'practical-premise-59v0l',
+        sub,
+        exp: now + 3600,
+        iat: now - 10,
+        auth_time: now - 10,
+      });
+      const sig = await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privKey, new TextEncoder().encode(`${h}.${p}`));
+      const s = Buffer.from(sig).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return `${h}.${p}.${s}`;
+    };
+
+    let jwkFetchCount = 0;
+    const jwkSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      if (String(url).includes('securetoken@system.gserviceaccount.com')) {
+        jwkFetchCount++;
+        // First fetch returns old key only; second fetch (triggered on cache miss for kid-rotated) returns new key
+        const keys = jwkFetchCount === 1 ? [jwk1] : [jwk1, jwk2];
+        return new Response(JSON.stringify({ keys }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+        });
+      }
+      throw new Error(`Unexpected fetch in S10: ${url}`);
+    });
+
+    const jwt1 = await signJwt('kid-old', kp1.privateKey, 'uid-real-rsa');
+    const jwt2 = await signJwt('kid-rotated', kp2.privateKey, 'uid-real-rsa');
+    const verifier = 'w'.repeat(48);
+    const challenge = await computeS256CodeChallenge(verifier);
+    const chapters = [
+      { id: 'c1', novelId: 'p1', chapterNumber: 1, title: 'Ch1', content: 'Initial', wordCount: 1, updatedAt: 100 },
+    ];
+    const store: RemoteStorageProvider = {
+      async listProjects() { return [{ id: 'p1', title: 'Book' }]; },
+      async getProject() { return { id: 'p1', title: 'Book' }; },
+      async listChapters() { return chapters; },
+      async getChapter() { return chapters[0]; },
+      async upsertChapter(_u, _p, ch) { chapters[0] = ch; return ch; },
+    };
+    const workerEnv = {
+      ALLOW_IN_MEMORY_KV_FOR_TESTS: 'true',
+      FIREBASE_PROJECT_ID: 'practical-premise-59v0l',
+      ENABLE_REMOTE_WRITES: 'true',
+      STORAGE_PROVIDER: store,
+    };
+
+    const a1 = await mcpWorker.fetch(
+      new Request('https://mcp.novelagent.test/oauth/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${jwt1}` },
+        body: JSON.stringify({
+          client_id: 'c1',
+          redirect_uri: 'https://app.test/cb',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp:read mcp:write',
+          write_consent_granted: true,
+          authorized_projects: ['p1'],
+        }),
+      }),
+      workerEnv
+    );
+    expect(a1.status).toBe(200);
+
+    // Rotated key misses cachedJwks and triggers automatic JWK refresh
+    const a2 = await mcpWorker.fetch(
+      new Request('https://mcp.novelagent.test/oauth/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${jwt2}` },
+        body: JSON.stringify({
+          client_id: 'c1',
+          redirect_uri: 'https://app.test/cb',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          scope: 'mcp:read mcp:write',
+          write_consent_granted: true,
+          authorized_projects: ['p1'],
+        }),
+      }),
+      workerEnv
+    );
+    expect(a2.status).toBe(200);
+    expect(jwkFetchCount).toBe(2);
+    const { code } = await a2.json();
+    jwkSpy.mockRestore();
+
+    const tok = await (
+      await mcpWorker.fetch(
+        new Request('https://mcp.novelagent.test/oauth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: 'c1', redirect_uri: 'https://app.test/cb' }),
+        }),
+        workerEnv
+      )
+    ).json();
+
+    // GET /mcp returns 405 with Allow header
+    const getMcp = await mcpWorker.fetch(
+      new Request('https://mcp.novelagent.test/mcp', { headers: { Authorization: `Bearer ${tok.access_token}` } }),
+      workerEnv
+    );
+    expect(getMcp.status).toBe(405);
+    expect(getMcp.headers.get('Allow')).toContain('POST');
+
+    // Negotiates 2024-11-05 protocolVersion
+    const initRes = await mcpWorker.fetch(
+      new Request('https://mcp.novelagent.test/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }),
+      }),
+      workerEnv
+    );
+    const initJson = await initRes.json();
+    expect(initJson.result.protocolVersion).toBe('2024-11-05');
+    const sid = initRes.headers.get('Mcp-Session-Id')!;
+
+    // notifications/initialized returns 202 + preserves Mcp-Session-Id
+    const notifRes = await mcpWorker.fetch(
+      new Request('https://mcp.novelagent.test/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok.access_token}`, 'Mcp-Session-Id': sid, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      }),
+      workerEnv
+    );
+    expect(notifRes.status).toBe(202);
+
+    // Empty update_chapter rejected with -32602 AND preserves Mcp-Session-Id header
+    const emptyUpdate = await mcpWorker.fetch(
+      new Request('https://mcp.novelagent.test/mcp', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tok.access_token}`, 'Mcp-Session-Id': sid, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'update_chapter', arguments: { projectId: 'p1', chapterId: 'c1' } } }),
+      }),
+      workerEnv
+    );
+    expect(emptyUpdate.headers.get('Mcp-Session-Id')).toBe(sid);
+    expect((await emptyUpdate.json()).error.code).toBe(-32602);
+
+    // Concurrent Drive edit between approval and replay triggers BYOS_CONFLICT (-32009)
+    const prop = await (
+      await mcpWorker.fetch(
+        new Request('https://mcp.novelagent.test/mcp', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok.access_token}`, 'Mcp-Session-Id': sid, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'update_chapter', arguments: { projectId: 'p1', chapterId: 'c1', content: 'Edit A' } } }),
+        }),
+        workerEnv
+      )
+    ).json();
+    await mcpWorker.fetch(
+      new Request(`https://mcp.novelagent.test/api/approvals/${prop.result.approvalId}/approve`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwt2}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+      { ...workerEnv, VERIFY_ID_TOKEN: async () => ({ uid: 'uid-real-rsa' }) }
+    );
+    // Author pushes newer edit directly to Drive
+    chapters[0].updatedAt = 500;
+    const conflictReplay = await (
+      await mcpWorker.fetch(
+        new Request('https://mcp.novelagent.test/mcp', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok.access_token}`, 'Mcp-Session-Id': sid, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'update_chapter', arguments: { projectId: 'p1', chapterId: 'c1', content: 'Edit A', approvalId: prop.result.approvalId } } }),
+        }),
+        workerEnv
+      )
+    ).json();
+    expect(conflictReplay.error.code).toBe(-32009);
+    expect(conflictReplay.error.message).toContain('BYOS_CONFLICT');
+  });
+
+  it('S11. Executes scripts/smoke-test-mcp.mjs end-to-end against a real loopback HTTP Worker server', async () => {
+    const execFileAsync = promisify(execFile);
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const ch of req) chunks.push(ch);
+      const bodyBuf = Buffer.concat(chunks);
+      const url = `http://127.0.0.1:${(server.address() as any).port}${req.url || '/'}`;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === 'string') headers.set(k, v);
+      }
+      const wRes = await mcpWorker.fetch(
+        new Request(url, {
+          method: req.method,
+          headers,
+          body: req.method === 'GET' || req.method === 'HEAD' ? undefined : bodyBuf,
+        }),
+        {
+          ALLOW_IN_MEMORY_KV_FOR_TESTS: 'true',
+          ALLOWED_ORIGINS: 'https://novel-agent.pages.dev',
+          VERIFY_ID_TOKEN: VERIFY_MOCK,
+        }
+      );
+      res.statusCode = wRes.status;
+      wRes.headers.forEach((v, k) => res.setHeader(k, v));
+      res.end(Buffer.from(await wRes.arrayBuffer()));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (server.address() as any).port;
+      const { stdout } = await execFileAsync(process.execPath, [path.resolve('scripts/smoke-test-mcp.mjs')], {
+        env: {
+          ...process.env,
+          WORKER_URL: `http://127.0.0.1:${port}`,
+          ALLOWED_ORIGIN: 'https://novel-agent.pages.dev',
+          FIREBASE_ID_TOKEN: 'fb-owner-alice',
+          AUTHORIZED_PROJECTS: 'smoke-proj',
+        },
+      });
+      expect(stdout).toContain('Smoke test complete: ALL PASSED');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

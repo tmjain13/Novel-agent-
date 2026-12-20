@@ -23,7 +23,7 @@ All critical and high-risk authentication, authorization, secret-persistence, in
 
 ## PoC Verification
 
-All Proof-of-Concept exploit assertions are encoded as deterministic automated tests in [`src/test/securityRemediation.test.ts`](./src/test/securityRemediation.test.ts) (`S1`–`S8`) and [`src/test/novelStudio.test.ts`](./src/test/novelStudio.test.ts) (`1`–`52`):
+All Proof-of-Concept exploit assertions are encoded as deterministic automated tests in [`src/test/securityRemediation.test.ts`](./src/test/securityRemediation.test.ts) (`S1`–`S11`) and [`src/test/novelStudio.test.ts`](./src/test/novelStudio.test.ts) (`1`–`52`, **63 tests total**):
 
 1. **PoC-01 (Unbound KV Fail-Closed — `S1`)**: Sending `POST /oauth/authorize` to `mcpWorker.fetch` with missing `MCP_KV` returns HTTP `503` `{ error: "kv_not_configured" }`.
 2. **PoC-02 (Forged `user_id` & `GET` Auto-Approve — `S2`)**: `GET /oauth/authorize` never issues an authorization code (`401` JSON without token); `POST /oauth/authorize` with Alice's Firebase token and `user_id: "bob-uid"` returns HTTP `403`.
@@ -33,3 +33,7 @@ All Proof-of-Concept exploit assertions are encoded as deterministic automated t
 6. **PoC-06 (Drive Revocation Leakage, `q` Injection & Conflict Overwrite — `S6`)**: Verified `fetch` URL contains zero query `?token=`, body carries form-encoded `token`, single quotes/backslashes in Drive names are escaped (`\\'` / `\\\\`), `pushProject` with stale `expectedRemoteUpdatedAt` throws `BYOS_CONFLICT`, and all 12 slices survive pull round-trip.
 7. **PoC-07 (Local Bridge Replay Tampering & Connector Stubs — `S7`)**: Modifying chapter content on an approved `LocalBridgeService` request fails SHA-256 `requestHash` verification; `mcpConnector` flags real `CanonFact` continuity findings and returns `NOT_IMPLEMENTED` for `create_draft`.
 8. **PoC-08 (CSP, RAM-Only Keys, Rebranding — `S8`)**: `public/_headers` enforces `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and omits unsafe script eval directives; all 9 `PROVIDER_CATALOG` connectors keep API keys in session RAM only; legacy brand tokens are cleanly migrated or scoped to compatibility fallbacks.
+9. **PoC-09 (Atomic 12-Slice Rollback, Character ID Pinning & Concurrent Approval Race — `S9`)**: Aborting an IndexedDB transaction mid-flight preserves existing `memoryCache` and persisted records cleanly; `update_character` pins `id`/`novelId`; concurrent `approveWriteRequest` calls execute once; `RemoteMCPServerService` enforces `*` gate on `create_project` and family revocation on refresh replay.
+10. **PoC-10 (Edge `.workers.dev` KV Guard, Real RS256 JWK Rotation, MCP Negotiation & `BYOS_CONFLICT` — `S10`)**: `.workers.dev` requests ignore `ALLOW_IN_MEMORY_KV_FOR_TESTS` (`503`); live WebCrypto RS256 JWTs verify and trigger JWK refresh on rotated `kid`; MCP negotiates `2024-11-05`, handles notifications (`202`), includes `Allow` on `405`, preserves `Mcp-Session-Id` on errors, and rejects stale writes with `-32009 BYOS_CONFLICT`.
+11. **PoC-11 (Live Loopback Smoke Test Script — `S11`)**: Executes `scripts/smoke-test-mcp.mjs` end-to-end against a real Node `http.Server` wrapping `mcpWorker.fetch` across discovery metadata, CORS, OAuth 2.1 PKCE, `initialize`, `notifications/initialized`, `tools/list`, `resources/list`, `DELETE /mcp`, and `/oauth/revoke`.
+

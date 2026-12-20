@@ -138,7 +138,8 @@ async function parseMcpResponse(res: Response, expectedId?: number): Promise<{ r
         detail = `${detail}: ${rawText.trim().slice(0, 180)}`;
       }
     }
-    throw new Error(detail);
+    const scrubbed = detail.replace(/Bearer\s+[A-Za-z0-9\-._~+/=]+/gi, 'Bearer [REDACTED]');
+    throw new Error(scrubbed);
   }
 
   if (!rawText.trim()) {
@@ -474,6 +475,11 @@ export const MCPClientService = {
         signal: options?.signal,
       }
     );
+
+    if (res.sessionId && res.sessionId !== conn.sessionId) {
+      conn.sessionId = res.sessionId;
+      this.saveConnectors(connectors);
+    }
 
     if (res.error) {
       throw new Error(res.error.message || `MCP tool error (code ${res.error.code ?? 'unknown'})`);
