@@ -13,8 +13,11 @@ import {
   Star,
   BookOpen,
   Info,
+  Sparkles,
+  ArrowRight,
+  Lock,
 } from 'lucide-react';
-import { AIProviderId, GlobalAIState, WritingTaskType, Novel, ProviderConnectionStatus } from '../types';
+import { AIProviderId, GlobalAIState, WritingTaskType, Novel, ProviderConnectionStatus, ProviderConfig } from '../types';
 import { StorageService } from '../db/storage';
 import { useDialogAccessibility } from '../hooks/useDialogAccessibility';
 import {
@@ -26,24 +29,27 @@ import {
   DiscoveredModel,
   GuidedDiagnosticStep,
 } from '../services/ai/providerRegistry';
+import {
+  PROVIDER_ORDER as ADAPTER_PROVIDER_ORDER,
+  GENERAL_API_COST_WARNING,
+  classifyConnectionError,
+  getProviderAdapter,
+} from '../services/ai/providerAdapters';
+import { HelpMeChoosePanel } from './smart-connect/HelpMeChoosePanel';
+import { SmartConnectWizard, WizardEntryMode } from './smart-connect/SmartConnectWizard';
+import { ConnectionHealthCard } from './smart-connect/ConnectionHealthCard';
 
 interface AIConnectionsModalProps {
   activeProject: Novel | null;
   onUpdateProject: (updated: Novel) => void;
   onClose: () => void;
+  initialProviderId?: AIProviderId;
+  initialWizardMode?: WizardEntryMode | null;
+  oauthNotice?: { ok: boolean; text: string } | null;
+  onClearOAuthNotice?: () => void;
 }
 
-const PROVIDER_ORDER: AIProviderId[] = [
-  'gemini',
-  'openai',
-  'anthropic',
-  'openrouter',
-  'groq',
-  'mistral',
-  'deepseek',
-  'openai-compatible',
-  'ollama',
-];
+const PROVIDER_ORDER: AIProviderId[] = ADAPTER_PROVIDER_ORDER;
 
 const TASK_LABELS: { id: WritingTaskType; label: string }[] = [
   { id: 'planner', label: 'Planner Mode' },
@@ -63,17 +69,26 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
   activeProject,
   onUpdateProject,
   onClose,
+  initialProviderId,
+  initialWizardMode = null,
+  oauthNotice = null,
+  onClearOAuthNotice,
 }) => {
   const [aiState, setAiState] = useState<GlobalAIState>(() => StorageService.getGlobalAIState());
-  const [selectedProvider, setSelectedProvider] = useState<AIProviderId>(aiState.defaultProviderId);
-  const [keyInput, setKeyInput] = useState<string>(() => StorageService.getProviderApiKey(aiState.defaultProviderId));
+  const startProvider = initialProviderId || aiState.defaultProviderId;
+  const [selectedProvider, setSelectedProvider] = useState<AIProviderId>(startProvider);
+  const [keyInput, setKeyInput] = useState<string>(() => StorageService.getProviderApiKey(startProvider));
   const [discoveredModels, setDiscoveredModels] = useState<Record<string, DiscoveredModel[]>>({});
   const [modelSearch, setModelSearch] = useState('');
   const [fetchingModels, setFetchingModels] = useState(false);
   const [testing, setTesting] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [tab, setTab] = useState<'providers' | 'live-test' | 'routing'>('providers');
+  const [statusMsg, setStatusMsg] = useState<{ ok: boolean; text: string } | null>(oauthNotice);
+  const [tab, setTab] = useState<'smart' | 'providers' | 'live-test' | 'routing'>('smart');
+  const [smartView, setSmartView] = useState<'home' | 'choose' | 'wizard'>(
+    initialWizardMode ? 'wizard' : 'home'
+  );
+  const [wizardMode, setWizardMode] = useState<WizardEntryMode>(initialWizardMode || 'auto');
   const [diagnosticRunning, setDiagnosticRunning] = useState(false);
   const [diagnosticSteps, setDiagnosticSteps] = useState<GuidedDiagnosticStep[]>([]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -96,19 +111,98 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
     setModelSearch('');
   };
 
-  const updateProviderConfig = (patch: Partial<typeof providerConfig>) => {
-    const next: GlobalAIState = {
-      ...aiState,
-      providers: {
-        ...aiState.providers,
-        [selectedProvider]: {
-          ...providerConfig,
-          ...patch,
+  const openWizardFor = (pid: AIProviderId, mode: WizardEntryMode = 'auto') => {
+    switchProviderTab(pid);
+    setWizardMode(mode);
+    setTab('smart');
+    setSmartView('wizard');
+  };
+
+  const updateProviderConfigFor = (pid: AIProviderId, patch: Partial<ProviderConfig>) => {
+    setAiState((prev) => {
+      const next: GlobalAIState = {
+        ...prev,
+        providers: {
+          ...prev.providers,
+          [pid]: {
+            ...prev.providers[pid],
+            ...patch,
+          },
         },
-      },
-    };
-    setAiState(next);
-    StorageService.saveGlobalAIState(next);
+      };
+      StorageService.saveGlobalAIState(next);
+      return next;
+    });
+  };
+
+  const updateProviderConfig = (patch: Partial<typeof providerConfig>) => {
+    updateProviderConfigFor(selectedProvider, patch);
+  };
+
+  const handleDisconnectFor = (pid: AIProviderId) => {
+    StorageService.clearProviderApiKey(pid);
+    if (pid === selectedProvider) {
+      setKeyInput('');
+    }
+    updateProviderConfigFor(pid, {
+      connectionStatus: 'untested',
+      lastErrorCategory: undefined,
+      lastErrorSummary: undefined,
+    });
+    setStatusMsg({ ok: true, text: `Disconnected ${PROVIDER_CATALOG[pid].name} key from session memory.` });
+  };
+
+  const handleTestFor = async (pid: AIProviderId) => {
+    switchProviderTab(pid);
+    setTesting(true);
+    setStatusMsg(null);
+    const key = StorageService.getProviderApiKey(pid).trim();
+    const cfg = aiState.providers[pid];
+    const res = await testProviderConnection(pid, key, cfg.defaultModel, cfg.baseUrl);
+    if (res.success) {
+      updateProviderConfigFor(pid, {
+        connectionStatus: 'connected',
+        lastTestedAt: Date.now(),
+        lastErrorCategory: undefined,
+        lastErrorSummary: undefined,
+      });
+    } else {
+      const diag = classifyConnectionError(res.message, pid, key);
+      updateProviderConfigFor(pid, {
+        connectionStatus: 'error',
+        lastTestedAt: Date.now(),
+        lastErrorCategory: diag.category,
+        lastErrorSummary: diag.sanitizedDetail,
+      });
+    }
+    setStatusMsg({ ok: res.success, text: res.message });
+    setTesting(false);
+  };
+
+  const handleDiscoverFor = async (pid: AIProviderId) => {
+    switchProviderTab(pid);
+    setFetchingModels(true);
+    setStatusMsg(null);
+    const key = StorageService.getProviderApiKey(pid);
+    const cfg = aiState.providers[pid];
+    try {
+      const models = await listProviderModels(pid, key, cfg.baseUrl);
+      setDiscoveredModels((prev) => ({ ...prev, [pid]: models }));
+      if (models.length > 0 && !cfg.defaultModel) {
+        updateProviderConfigFor(pid, { defaultModel: models[0].id });
+      }
+      setStatusMsg({
+        ok: true,
+        text: `Discovered ${models.length} model(s) from ${PROVIDER_CATALOG[pid].name}.`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to discover models.',
+      });
+    } finally {
+      setFetchingModels(false);
+    }
   };
 
   const handleToggleFavoriteModel = (modelId: string) => {
@@ -136,10 +230,7 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
   };
 
   const handleClearKey = () => {
-    StorageService.clearProviderApiKey(selectedProvider);
-    setKeyInput('');
-    updateProviderConfig({ connectionStatus: 'untested' });
-    setStatusMsg({ ok: true, text: `Disconnected ${meta.name} key from session memory.` });
+    handleDisconnectFor(selectedProvider);
   };
 
   const handleTest = async () => {
@@ -154,10 +245,22 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
       providerConfig.defaultModel,
       providerConfig.baseUrl
     );
-    updateProviderConfig({
-      connectionStatus: res.success ? 'connected' : 'error',
-      lastTestedAt: Date.now(),
-    });
+    if (res.success) {
+      updateProviderConfig({
+        connectionStatus: 'connected',
+        lastTestedAt: Date.now(),
+        lastErrorCategory: undefined,
+        lastErrorSummary: undefined,
+      });
+    } else {
+      const diag = classifyConnectionError(res.message, selectedProvider, keyInput.trim());
+      updateProviderConfig({
+        connectionStatus: 'error',
+        lastTestedAt: Date.now(),
+        lastErrorCategory: diag.category,
+        lastErrorSummary: diag.sanitizedDetail,
+      });
+    }
     setStatusMsg({ ok: res.success, text: res.message });
     setTesting(false);
   };
@@ -199,6 +302,9 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
       updateProviderConfig({
         connectionStatus: res.overallSuccess ? 'connected' : 'error',
         lastTestedAt: Date.now(),
+        ...(res.overallSuccess
+          ? { lastErrorCategory: undefined, lastErrorSummary: undefined }
+          : {}),
       });
     } finally {
       setDiagnosticRunning(false);
@@ -206,9 +312,11 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
   };
 
   const handleSetDefaultProvider = (pid: AIProviderId) => {
-    const next: GlobalAIState = { ...aiState, defaultProviderId: pid };
-    setAiState(next);
-    StorageService.saveGlobalAIState(next);
+    setAiState((prev) => {
+      const next: GlobalAIState = { ...prev, defaultProviderId: pid };
+      StorageService.saveGlobalAIState(next);
+      return next;
+    });
   };
 
   const handleTaskRouteChange = (task: WritingTaskType, providerId: AIProviderId, model?: string) => {
@@ -231,58 +339,83 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
       m.label.toLowerCase().includes(modelSearch.toLowerCase())
   );
 
+  const defaultProviderId = aiState.defaultProviderId;
+  const defaultProviderCfg = aiState.providers[defaultProviderId];
+  const defaultHasKey = Boolean(StorageService.getProviderApiKey(defaultProviderId));
+  const defaultStatus = getProviderConnectionStatus(
+    defaultProviderId,
+    defaultProviderCfg,
+    defaultHasKey
+  );
+
   return (
     <div
       ref={dialogRef}
       role="dialog"
       aria-modal="true"
-      aria-label="AI Connection Center"
+      aria-label="Smart AI Connect"
       className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-y-auto"
     >
       <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-t-3xl sm:rounded-2xl max-w-4xl w-full max-h-[92vh] flex flex-col shadow-2xl">
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-200 dark:border-zinc-800 shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-indigo-700 text-white flex items-center justify-center">
-              <Key className="w-4 h-4" />
+        <div className="flex items-center justify-between px-4 sm:px-6 py-4 border-b border-zinc-200 dark:border-zinc-800 shrink-0 gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-indigo-700 text-white flex items-center justify-center shrink-0">
+              <Sparkles className="w-4 h-4" />
             </div>
-            <div>
-              <h2 className="font-display text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-                AI Connection Center (BYOK)
+            <div className="min-w-0">
+              <h2 className="font-display text-lg font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                Smart AI Connect
               </h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                Connect your own provider keys. Keys stay in session RAM only and clear on page refresh.
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                Your own AI credentials · Session RAM only · Clears on refresh
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
             aria-label="Close AI Connections"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* Sub-tabs */}
-        <div role="tablist" aria-label="AI Connection Sections" className="px-6 pt-3 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-2 shrink-0">
+        <div
+          role="tablist"
+          aria-label="AI Connection Sections"
+          className="px-4 sm:px-6 pt-2 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-1 overflow-x-auto shrink-0"
+        >
+          <button
+            role="tab"
+            aria-selected={tab === 'smart'}
+            onClick={() => setTab('smart')}
+            className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap flex items-center gap-1.5 ${
+              tab === 'smart'
+                ? 'border-indigo-600 text-indigo-700 dark:text-indigo-400'
+                : 'border-transparent text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" /> Connect Your AI
+          </button>
           <button
             role="tab"
             aria-selected={tab === 'providers'}
             onClick={() => setTab('providers')}
-            className={`min-h-[40px] px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+            className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
               tab === 'providers'
                 ? 'border-indigo-600 text-indigo-700 dark:text-indigo-400'
                 : 'border-transparent text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
             }`}
           >
-            Provider Connectors
+            Advanced Setup
           </button>
           <button
             role="tab"
             aria-selected={tab === 'live-test'}
             onClick={() => setTab('live-test')}
-            className={`min-h-[40px] px-4 py-2 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap flex items-center gap-1.5 ${
               tab === 'live-test'
                 ? 'border-indigo-600 text-indigo-700 dark:text-indigo-400'
                 : 'border-transparent text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -294,7 +427,7 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
             role="tab"
             aria-selected={tab === 'routing'}
             onClick={() => setTab('routing')}
-            className={`min-h-[40px] px-4 py-2 text-sm font-medium border-b-2 transition-colors flex items-center gap-1.5 ${
+            className={`min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-medium border-b-2 transition-colors whitespace-nowrap flex items-center gap-1.5 ${
               tab === 'routing'
                 ? 'border-indigo-600 text-indigo-700 dark:text-indigo-400'
                 : 'border-transparent text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'
@@ -305,8 +438,229 @@ export const AIConnectionsModal: React.FC<AIConnectionsModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-6 overflow-y-auto flex-1">
-          {tab === 'providers' ? (
+        <div className="p-4 sm:p-6 overflow-y-auto flex-1">
+          {tab === 'smart' ? (
+            smartView === 'choose' ? (
+              <HelpMeChoosePanel
+                onBack={() => setSmartView('home')}
+                onSelectProvider={(pid) => openWizardFor(pid, 'auto')}
+              />
+            ) : smartView === 'wizard' ? (
+              <SmartConnectWizard
+                providerId={selectedProvider}
+                entryMode={wizardMode}
+                config={providerConfig}
+                oauthNotice={oauthNotice}
+                onUpdateConfig={(patch) => updateProviderConfigFor(selectedProvider, patch)}
+                onSetDefaultProvider={handleSetDefaultProvider}
+                onDisconnect={() => handleDisconnectFor(selectedProvider)}
+                onBack={() => {
+                  onClearOAuthNotice?.();
+                  setSmartView('home');
+                }}
+                onDone={() => {
+                  onClearOAuthNotice?.();
+                  onClose();
+                }}
+              />
+            ) : (
+              <div className="space-y-6">
+                {/* Main Hero */}
+                <div className="space-y-3">
+                  <div>
+                    <h3 className="font-display text-xl sm:text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
+                      Connect Your AI
+                    </h3>
+                    <p className="text-sm text-zinc-600 dark:text-zinc-400 mt-1">
+                      Choose your AI provider. We&apos;ll help you connect it in a few simple steps.
+                    </p>
+                  </div>
+
+                  {/* Primary Quick Actions */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openWizardFor(defaultProviderId, 'auto')}
+                      className="min-h-[44px] px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" /> Connect AI
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSmartView('choose')}
+                      className="min-h-[44px] px-4 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-950/70 text-xs font-semibold inline-flex items-center gap-1.5"
+                    >
+                      Help me choose
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openWizardFor(selectedProvider, 'have-key')}
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1.5"
+                    >
+                      <Key className="w-3.5 h-3.5" /> I already have an API key
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openWizardFor(selectedProvider, 'need-key')}
+                      className="min-h-[44px] px-3.5 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 text-xs font-medium text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 inline-flex items-center gap-1.5"
+                    >
+                      I don&apos;t have an API key
+                    </button>
+                  </div>
+                </div>
+
+                {/* Inline Status Banner */}
+                {statusMsg && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`p-3 rounded-xl text-xs flex items-start gap-2 border ${
+                      statusMsg.ok
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                        : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-800 text-red-900 dark:text-red-200'
+                    }`}
+                  >
+                    {statusMsg.ok ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <span>{statusMsg.text}</span>
+                  </div>
+                )}
+
+                {/* Connection Health Card */}
+                <ConnectionHealthCard
+                  providerId={defaultProviderId}
+                  config={defaultProviderCfg}
+                  status={defaultStatus}
+                  testing={testing && selectedProvider === defaultProviderId}
+                  onTest={() => void handleTestFor(defaultProviderId)}
+                  onChangeModel={() => {
+                    switchProviderTab(defaultProviderId);
+                    setTab('providers');
+                  }}
+                  onDisconnect={() => handleDisconnectFor(defaultProviderId)}
+                  canDisconnect={defaultHasKey}
+                />
+
+                {/* Provider Cards */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-semibold text-zinc-500 dark:text-zinc-400 uppercase tracking-wide">
+                      Choose a Provider ({PROVIDER_ORDER.length})
+                    </h4>
+                    <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      API usage may incur charges from your provider
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {PROVIDER_ORDER.map((pid) => {
+                      const adapter = getProviderAdapter(pid);
+                      const cfg = aiState.providers[pid];
+                      const hasKey = Boolean(StorageService.getProviderApiKey(pid));
+                      const pStatus = getProviderConnectionStatus(pid, cfg, hasKey);
+                      const isConnected = pStatus === 'Verified Working';
+                      const isDefault = aiState.defaultProviderId === pid;
+                      return (
+                        <div
+                          key={pid}
+                          className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition-colors ${
+                            isConnected
+                              ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/40 dark:bg-emerald-950/20'
+                              : isDefault
+                              ? 'border-indigo-300 dark:border-indigo-800 bg-indigo-50/30 dark:bg-indigo-950/20'
+                              : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900'
+                          }`}
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div
+                                  className={`w-10 h-10 rounded-xl font-bold text-xs flex items-center justify-center shrink-0 ${adapter.badgeColorClass}`}
+                                  aria-hidden="true"
+                                >
+                                  {adapter.monogram}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                                    {adapter.name}
+                                  </div>
+                                  <div className={`text-[11px] font-medium ${statusColorClass(pStatus)}`}>
+                                    {isConnected ? 'Connected' : pStatus}
+                                  </div>
+                                </div>
+                              </div>
+                              {adapter.oauth.supported && (
+                                <span
+                                  title="Official OAuth PKCE supported"
+                                  className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-800 dark:text-indigo-300 inline-flex items-center gap-1 shrink-0"
+                                >
+                                  <Lock className="w-2.5 h-2.5" /> OAuth
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                              {adapter.description}
+                            </p>
+                          </div>
+
+                          <div className="space-y-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => openWizardFor(pid, 'auto')}
+                              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                            >
+                              {isConnected ? 'Manage' : 'Connect'} {adapter.shortName}
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </button>
+
+                            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() => void handleDiscoverFor(pid)}
+                                disabled={fetchingModels}
+                                className="min-h-[32px] px-2 rounded-lg text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                              >
+                                Discover models
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleTestFor(pid)}
+                                disabled={testing}
+                                className="min-h-[32px] px-2 rounded-lg text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                              >
+                                Test
+                              </button>
+                              {hasKey && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDisconnectFor(pid)}
+                                  className="min-h-[32px] px-2 rounded-lg text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+                                >
+                                  Disconnect
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Honest Privacy + Billing Footer */}
+                <div className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-start gap-2 pt-1 border-t border-zinc-200 dark:border-zinc-800">
+                  <Info className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    {GENERAL_API_COST_WARNING} Prefer not to connect AI? Close this window anytime to continue writing offline in Manual Mode.
+                  </span>
+                </div>
+              </div>
+            )
+          ) : tab === 'providers' ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               {/* Provider List */}
               <div className="space-y-1.5">

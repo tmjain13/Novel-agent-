@@ -307,6 +307,17 @@ export type ProviderConnectionStatus =
   | 'Configured, Not Tested'
   | 'Requires Compatible Endpoint';
 
+export type ConnectionErrorCategory =
+  | 'invalid-key'
+  | 'quota-limit'
+  | 'cors-blocked'
+  | 'provider-unavailable'
+  | 'model-unavailable'
+  | 'offline'
+  | 'timeout'
+  | 'cancelled'
+  | 'unknown';
+
 export interface ProviderConfig {
   providerId: AIProviderId;
   baseUrl?: string;
@@ -315,6 +326,8 @@ export interface ProviderConfig {
   favoriteModels?: string[];
   connectionStatus?: 'untested' | 'connected' | 'error';
   lastTestedAt?: number;
+  lastErrorCategory?: ConnectionErrorCategory;
+  lastErrorSummary?: string;
 }
 
 export interface GlobalAIState {

@@ -17,6 +17,7 @@
 | Drive BYOS 12-Slice Atomic Sync | `src/db/storage.ts`, `storageAdapter.ts`, `SettingsTab.tsx` | Escapes Drive query literals (`escapeDriveQueryLiteral`), enforces `BYOS_CONFLICT` checks, validates pulled bundles, and persists all 12 slices inside one atomic IndexedDB transaction (`StorageService.upsertProjectBundle`) to recover cleanly from partial write errors. |
 | Local Bridge & Connector Hygiene | `localBridge.ts`, `mcpConnector.ts` | Binds write approvals to SHA-256 `requestHash`, claims approvals synchronously before async execution, gates `create_project` behind `*`, pins `id`/`novelId` in `update_character`, runs real deterministic continuity scans, and marks unimplemented LLM tools `NOT_IMPLEMENTED`. |
 | CSP & RAM-Only BYOK | `public/_headers`, `providerRegistry.ts` | Enforces strict CSP (`script-src 'self'`, `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`) while keeping all 9 AI provider keys strictly in session RAM. |
+| Smart AI Connect & OpenRouter PKCE | `openRouterOAuth.ts`, `SmartConnectWizard.tsx`, `providerAdapters.ts`, `App.tsx` | Enforces HTTPS/loopback `redirect_uri` validation, `S256` PKCE, strict `sessionStorage` transaction integrity (charset, origin, 5-min TTL), synchronous consumption before token exchange, `cache: 'no-store'` / `referrerPolicy: 'no-referrer'` / `redirect: 'error'` exchange fetch, verifier/code/key redaction, control-character rejection, RAM-only returned key storage, and exact `URLSearchParams` callback matching. |
 
 ## PoC Verification
 
@@ -42,3 +43,11 @@
   2. On replay, `existing.updatedAt > appr.expectedChapterUpdatedAt` triggers at `worker/mcpWorker.ts`.
   3. Worker deletes the stale approval and returns JSON-RPC error `-32009` (`BYOS_CONFLICT`).
 - **Outcome**: **Handled Safely** — Newer author prose is never silently overwritten.
+
+### 4. Tampered OpenRouter PKCE Transaction & Exchange Error Echo (`src/services/ai/openRouterOAuth.ts`)
+- **Scenario**: A tampered `sessionStorage` entry sets a 1-hour TTL or non-HTTPS `redirectUri`, or an HTTP 400 error body echoes back `code_verifier` and `code`.
+- **Step-by-Step Trace**:
+  1. `readPendingOpenRouterTransaction()` checks `providerId`, base64url charset/length bounds, HTTPS/loopback scheme, `smart_ai_oauth=openrouter` param, and `expiresAt - createdAt <= 5 minutes`. Invalid entries are wiped and rejected before any `fetch`.
+  2. On a valid transaction, the exchange POST sets `cache: 'no-store'`, `referrerPolicy: 'no-referrer'`, and `redirect: 'error'`, and passes any error text through `scrubOAuthSecrets(errText, [pending.codeVerifier, code])`.
+  3. Returned keys are rejected if they contain whitespace/control characters and are written solely to session RAM via `StorageService.setProviderApiKey`.
+- **Outcome**: **Handled Safely** — Note: because OpenRouter's PKCE flow does not guarantee echoing `state`, classic `state`-parameter CSRF protection is not claimed; PKCE `S256` verifier binding and single-use 5-minute `sessionStorage` correlation prevent code interception and reject uninitiated callbacks.

@@ -122,6 +122,11 @@ export default function App() {
   // Modals & First-Launch Quick Start
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
   const [showAIConnectionsModal, setShowAIConnectionsModal] = useState(false);
+  const [smartConnectInit, setSmartConnectInit] = useState<{
+    providerId?: 'openrouter';
+    wizardMode?: 'oauth-callback' | 'auto' | null;
+    oauthNotice?: { ok: boolean; text: string } | null;
+  }>({});
   const [showExportModal, setShowExportModal] = useState(false);
   const [quickStartTitle, setQuickStartTitle] = useState('');
   const [quickStartType, setQuickStartType] = useState<ProjectType>('novel');
@@ -221,6 +226,25 @@ export default function App() {
         loadProjectSlices(activeId);
       }
       setIsReady(true);
+
+      // Handle official OpenRouter PKCE callback strictly in RAM (dynamically imported to keep initial bundle lean)
+      if (
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('smart_ai_oauth') === 'openrouter'
+      ) {
+        import('./services/ai/openRouterOAuth')
+          .then(({ completeOpenRouterPKCECallback }) => completeOpenRouterPKCECallback())
+          .then((res) => {
+            if (!res.handled) return;
+            setSmartConnectInit({
+              providerId: 'openrouter',
+              wizardMode: res.ok ? 'oauth-callback' : 'auto',
+              oauthNotice: { ok: res.ok, text: res.message },
+            });
+            setShowAIConnectionsModal(true);
+          })
+          .catch(() => {});
+      }
     });
   }, []);
 
@@ -850,7 +874,16 @@ export default function App() {
           <AIConnectionsModal
             activeProject={activeProject}
             onUpdateProject={handleUpdateProject}
-            onClose={() => setShowAIConnectionsModal(false)}
+            initialProviderId={smartConnectInit.providerId}
+            initialWizardMode={smartConnectInit.wizardMode}
+            oauthNotice={smartConnectInit.oauthNotice}
+            onClearOAuthNotice={() =>
+              setSmartConnectInit((prev) => ({ ...prev, oauthNotice: null }))
+            }
+            onClose={() => {
+              setShowAIConnectionsModal(false);
+              setSmartConnectInit({});
+            }}
           />
         )}
 
