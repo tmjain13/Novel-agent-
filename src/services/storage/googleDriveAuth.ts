@@ -1,6 +1,11 @@
 import { initializeApp, getApps, FirebaseApp } from 'firebase/app';
 import {
   getAuth,
+  initializeAuth,
+  indexedDBLocalPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  browserPopupRedirectResolver,
   signInWithPopup,
   GoogleAuthProvider,
   onAuthStateChanged,
@@ -24,7 +29,25 @@ function ensureFirebaseAuth(): Auth {
   if (authInstance) return authInstance;
   const existingApps = getApps();
   appInstance = existingApps.length > 0 ? existingApps[0] : initializeApp(firebaseConfig);
-  authInstance = getAuth(appInstance);
+  try {
+    // Avoid attaching browserPopupRedirectResolver eagerly at init time:
+    // on mobile/Safari/iOS Firebase proactively injects https://apis.google.com/js/api.js
+    // even when the user never clicks "Sign in with Google" (e.g. local backup / diagnostics).
+    authInstance = initializeAuth(appInstance, {
+      persistence: [
+        indexedDBLocalPersistence,
+        browserLocalPersistence,
+        browserSessionPersistence,
+      ],
+    });
+  } catch (err: unknown) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code === 'auth/already-initialized') {
+      authInstance = getAuth(appInstance);
+    } else {
+      throw err;
+    }
+  }
   return authInstance;
 }
 
@@ -54,7 +77,7 @@ export async function signInWithGoogleDriveBYOS(): Promise<{ user: User; accessT
 
   isSigningIn = true;
   try {
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Google sign-in succeeded, but no Drive access token was returned. Please try again.');

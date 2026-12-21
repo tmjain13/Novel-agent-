@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Novel Agent — Local QA Dashboard</title>
+    <style>
+      :root { color-scheme: light; font-family: system-ui, -apple-system, sans-serif; }
+      body { margin: 0; background: #faf9f6; color: #18181b; padding: 24px; }
+      .wrap { max-width: 1080px; margin: 0 auto; }
+      header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
+      h1 { margin: 0; font-size: 24px; }
+      .sub { font-size: 13px; color: #52525b; margin-top: 4px; }
+      .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      button { min-height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid #d4d4d8; background: #fff; color: #18181b; font-weight: 600; font-size: 13px; cursor: pointer; }
+      button.primary { background: #3730a3; color: #fff; border-color: #3730a3; }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
+      .card { background: #fff; border: 1px solid #e4e4e7; border-radius: 14px; padding: 14px; }
+      .label { font-size: 12px; color: #52525b; }
+      .val { font-size: 20px; font-weight: 700; margin-top: 6px; }
+      .ok { color: #047857; }
+      .fail { color: #b91c1c; }
+      .warn { color: #b45309; }
+      .banner { padding: 12px 16px; border-radius: 12px; background: #eef2ff; border: 1px solid #c7d2fe; font-size: 13px; margin-bottom: 18px; }
+      table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      th, td { text-align: left; padding: 10px; border-bottom: 1px solid #e4e4e7; vertical-align: top; }
+      .shots { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+      .shots img { width: 100%; border-radius: 10px; border: 1px solid #d4d4d8; }
+      pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; background: #f4f4f5; padding: 12px; border-radius: 10px; }
+      .hidden { display: none; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div>
+          <h1>Novel Agent — Local QA Dashboard</h1>
+          <div class="sub">Localhost only · Synthetic data · Zero paid AI requests · Production bundle untouched</div>
+        </div>
+        <div class="actions">
+          <button class="primary" data-mode="quick">Run Quick Test</button>
+          <button data-mode="full">Run Full Test</button>
+          <button data-mode="mobile">Run Mobile Test</button>
+          <button id="btn-diagnose">Analyze Failures with AI</button>
+          <button id="btn-toggle-json">View Detailed Report</button>
+        </div>
+      </header>
+
+      <div id="status-banner" class="banner">Loading latest local QA results…</div>
+
+      <section class="grid" id="summary-grid"></section>
+
+      <section class="card" style="margin-bottom: 16px;">
+        <h2 style="margin:0 0 8px 0;font-size:16px;">Plain-Language Diagnosis (Level 2 · Read-Only)</h2>
+        <div id="diagnosis-area" style="font-size:13px;color:#3f3f46;">Click "Analyze Failures with AI" after a test run to generate plain-language explanations (free rule-based mode by default).</div>
+      </section>
+
+      <section class="card" style="margin-bottom: 16px;">
+        <h2 style="margin:0 0 8px 0;font-size:16px;">Browser Test Results</h2>
+        <table>
+          <thead><tr><th>Test</th><th>Viewport</th><th>Status</th><th>Time</th><th>Details</th></tr></thead>
+          <tbody id="tests-body"></tbody>
+        </table>
+      </section>
+
+      <section class="card" style="margin-bottom: 16px;">
+        <h2 style="margin:0 0 8px 0;font-size:16px;">Synthetic Viewport Screenshots</h2>
+        <div id="shots-area" class="shots"></div>
+      </section>
+
+      <section class="card hidden" id="raw-section">
+        <h2 style="margin:0 0 8px 0;font-size:16px;">Detailed JSON Report (Sanitized)</h2>
+        <pre id="raw-json"></pre>
+      </section>
+    </div>
+
+    <script>
+      const statusBanner = document.getElementById('status-banner');
+      const summaryGrid = document.getElementById('summary-grid');
+      const testsBody = document.getElementById('tests-body');
+      const shotsArea = document.getElementById('shots-area');
+      const diagnosisArea = document.getElementById('diagnosis-area');
+      const rawSection = document.getElementById('raw-section');
+      const rawJson = document.getElementById('raw-json');
+
+      function el(tag, text, cls) {
+        const node = document.createElement(tag);
+        if (text !== undefined) node.textContent = String(text);
+        if (cls) node.className = cls;
+        return node;
+      }
+
+      function statusClass(val) {
+        if (val === 'PASS' || val === 'HEALTHY' || val === 'passed' || val === 0) return 'ok';
+        if (val === 'FAIL' || val === 'NEEDS ATTENTION' || val === 'failed') return 'fail';
+        if (val === 'REVIEW' || val === 'review') return 'warn';
+        return '';
+      }
+
+      function renderCards(report) {
+        summaryGrid.textContent = '';
+        const s = report.summary || {};
+        const t = report.totals || {};
+        const items = [
+          ['Overall Health', s.overall || 'NOT RUN'],
+          ['Core Features', s.coreFeatures || 'NOT RUN'],
+          ['Smart AI Connect', s.smartAIConnect || 'NOT RUN'],
+          ['Storage', s.storage || 'NOT RUN'],
+          ['Mobile Layout', s.mobileLayout || 'NOT RUN'],
+          ['Desktop Status', s.desktopStatus || 'NOT RUN'],
+          ['Passed / Total', `${t.passed ?? 0} / ${t.total ?? 0}`],
+          ['Failed', t.failed ?? 0],
+          ['Needs Review', t.needsReview ?? 0],
+          ['Browser Errors', s.browserErrors ?? 0],
+          ['Network Errors', s.networkErrors ?? 0],
+          ['Last Run', report.generatedAt ? new Date(report.generatedAt).toLocaleString() : 'Never'],
+        ];
+        for (const [label, value] of items) {
+          const card = el('div', undefined, 'card');
+          card.appendChild(el('div', label, 'label'));
+          card.appendChild(el('div', value, `val ${statusClass(value)}`));
+          summaryGrid.appendChild(card);
+        }
+      }
+
+      function renderDiagnosis(diag) {
+        diagnosisArea.textContent = '';
+        if (!diag) {
+          diagnosisArea.textContent = 'No diagnosis generated yet. Click "Analyze Failures with AI" to inspect the latest run.';
+          return;
+        }
+        diagnosisArea.appendChild(el('p', diag.aiNarrative || 'Diagnosis complete.'));
+        for (const f of diag.findings || []) {
+          const box = el('div', undefined, 'card');
+          box.style.marginTop = '8px';
+          box.appendChild(el('div', `[${f.severity}] ${f.test} (${f.project})`, 'fail'));
+          box.appendChild(el('div', `Confidence: ${f.confidence} | Reproducible: ${f.reproducible}`, 'sub'));
+          box.appendChild(el('p', `Likely cause: ${f.likelyRootCause}`));
+          box.appendChild(el('p', `Suggested fix: ${f.suggestedFix}`));
+          diagnosisArea.appendChild(box);
+        }
+      }
+
+      async function loadReport() {
+        const res = await fetch('/api/report', { cache: 'no-store' });
+        const data = await res.json();
+        const busy = Boolean(data.runningJob);
+        document.querySelectorAll('header button').forEach((b) => {
+          if (b.id !== 'btn-toggle-json') b.disabled = busy;
+        });
+
+        if (busy) {
+          statusBanner.textContent = `Running ${data.runningJob.name} (started ${new Date(data.runningJob.startedAt).toLocaleTimeString()})… Refreshing automatically.`;
+        } else if (data.report) {
+          statusBanner.textContent = `Application: ${data.report.appName} | Mode: ${data.report.mode} | Browser: ${data.report.browserVersion} | Permission: ${data.report.permissionLevel}`;
+        } else {
+          statusBanner.textContent = 'No local test report yet. Click "Run Quick Test" to start.';
+        }
+
+        if (data.report) {
+          renderCards(data.report);
+          testsBody.textContent = '';
+          for (const test of data.report.tests || []) {
+            const tr = el('tr');
+            tr.appendChild(el('td', test.title));
+            tr.appendChild(el('td', test.project));
+            tr.appendChild(el('td', test.status.toUpperCase(), statusClass(test.status)));
+            tr.appendChild(el('td', `${Math.round((test.durationMs || 0) / 100) / 10}s`));
+            tr.appendChild(el('td', test.error || '—'));
+            testsBody.appendChild(tr);
+          }
+
+          shotsArea.textContent = '';
+          for (const name of data.report.screenshots || []) {
+            const fig = el('div');
+            const img = document.createElement('img');
+            img.src = `/api/screenshots/${encodeURIComponent(name)}`;
+            img.alt = name;
+            fig.appendChild(img);
+            fig.appendChild(el('div', name, 'sub'));
+            shotsArea.appendChild(fig);
+          }
+          rawJson.textContent = JSON.stringify(data.report, null, 2);
+        }
+
+        renderDiagnosis(data.diagnosis);
+      }
+
+      document.querySelectorAll('button[data-mode]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const mode = btn.getAttribute('data-mode');
+          await fetch('/api/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode }),
+          });
+          await loadReport();
+        });
+      });
+
+      document.getElementById('btn-diagnose').addEventListener('click', async () => {
+        await fetch('/api/diagnose', { method: 'POST' });
+        await loadReport();
+      });
+
+      document.getElementById('btn-toggle-json').addEventListener('click', () => {
+        rawSection.classList.toggle('hidden');
+      });
+
+      loadReport();
+      setInterval(loadReport, 4000);
+    </script>
+  </body>
+</html>
