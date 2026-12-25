@@ -978,14 +978,15 @@ describe('Novel Agent — Security Remediation & Regression Suite', () => {
         workerEnv
       )
     ).json();
-    await mcpWorker.fetch(
+    const approveRes = await mcpWorker.fetch(
       new Request(`https://mcp.novelagent.test/api/approvals/${prop.result.approvalId}/approve`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${jwt2}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ expectedContentHash: prop.result.contentHash }),
       }),
       { ...workerEnv, VERIFY_ID_TOKEN: async () => ({ uid: 'uid-real-rsa' }) }
     );
+    expect(approveRes.status).toBe(200);
     // Author pushes newer edit directly to Drive
     chapters[0].updatedAt = 500;
     const conflictReplay = await (

@@ -4,6 +4,7 @@ import {
   Chapter,
 } from '../../types';
 import { runDeterministicContinuityScan } from '../../utils/continuityScanner';
+import { validateAgainstSchema, JsonSchema } from '../agent/schemaValidator';
 
 export interface MCPToolRequest {
   toolName: string;
@@ -47,6 +48,27 @@ export const MCP_MUTATING_WRITE_TOOLS = new Set([
 
 export const MCP_WRITE_TOOLS = new Set([...MCP_MUTATING_WRITE_TOOLS]);
 
+/** Unimplemented tool names retained solely to return explicit NOT_IMPLEMENTED errors instead of silent stubs. */
+export const MCP_NOT_IMPLEMENTED_TOOLS = new Set([
+  'create_draft',
+  'revise_draft',
+  'prepare_chapter_outline',
+  'update_timeline',
+]);
+
+/** Documented aliases mapped to canonical entries in MCP_TOOL_DEFINITIONS. */
+export const MCP_TOOL_ALIASES: Record<string, string> = {
+  save_chapter: 'update_chapter',
+  get_locations: 'get_world_information',
+  search_timeline: 'get_timeline',
+  check_character_continuity: 'analyze_chapter_continuity',
+  check_plot_consistency: 'analyze_chapter_continuity',
+  find_unresolved_plot_threads: 'analyze_chapter_continuity',
+  analyze_repeated_phrases: 'analyze_chapter_continuity',
+  get_world_rules: 'get_story_guide',
+  search_world_information: 'search_story_guide',
+};
+
 export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
   { name: 'list_projects', description: 'List novel projects available in the authorized workspace.', readOnly: true, inputSchema: { type: 'object', properties: {} } },
   { name: 'get_project', description: 'Retrieve metadata for a novel project.', readOnly: true, inputSchema: { type: 'object', properties: { projectId: { type: 'string' } }, required: ['projectId'] } },
@@ -80,26 +102,49 @@ export const MCP_TOOL_DEFINITIONS: MCPToolDefinition[] = [
 ];
 
 function validateToolArguments(toolName: string, args: unknown): string | null {
+  if (!toolName || typeof toolName !== 'string' || !toolName.trim()) {
+    return 'Valid tool name is required.';
+  }
   if (!args || typeof args !== 'object' || Array.isArray(args)) {
     return 'Tool arguments must be a JSON object.';
   }
-  const def = MCP_TOOL_DEFINITIONS.find((t) => t.name === toolName);
-  if (!def) return null;
+  if (MCP_NOT_IMPLEMENTED_TOOLS.has(toolName)) {
+    return null;
+  }
+  const canonicalName = MCP_TOOL_ALIASES[toolName] || toolName;
+  const def = MCP_TOOL_DEFINITIONS.find((t) => t.name === canonicalName);
+  if (!def) {
+    return `Unknown tool name: ${toolName}`;
+  }
+
+  const schema: JsonSchema = {
+    type: 'object',
+    additionalProperties: false,
+    required: def.inputSchema.required,
+    properties: Object.fromEntries(
+      Object.entries(def.inputSchema.properties).map(([key, prop]) => [
+        key,
+        {
+          type: prop.type as JsonSchema['type'],
+          ...(prop.type === 'object' ? { additionalProperties: true } : {}),
+          ...(prop.type === 'string' && def.inputSchema.required?.includes(key) ? { minLength: 1 } : {}),
+        },
+      ])
+    ),
+  };
+
+  const validation = validateAgainstSchema(args, schema, { strict: true });
+  if (!validation.valid) {
+    const first = validation.errors[0];
+    return `Invalid tool arguments (${first.path}): ${first.message}`;
+  }
+
   const record = args as Record<string, any>;
   for (const reqKey of def.inputSchema.required || []) {
     const val = record[reqKey];
     const expectedType = def.inputSchema.properties[reqKey]?.type;
-    if (val === undefined || val === null || (expectedType === 'string' && typeof val === 'string' && !val.trim())) {
+    if (expectedType === 'string' && typeof val === 'string' && !val.trim()) {
       return `Missing or empty required argument: ${reqKey}`;
-    }
-    if (expectedType === 'string' && typeof val !== 'string') {
-      return `Argument "${reqKey}" must be a string.`;
-    }
-    if (expectedType === 'number' && typeof val !== 'number') {
-      return `Argument "${reqKey}" must be a number.`;
-    }
-    if (expectedType === 'object' && (typeof val !== 'object' || Array.isArray(val))) {
-      return `Argument "${reqKey}" must be an object.`;
     }
   }
   return null;
@@ -457,10 +502,11 @@ export async function executeMCPTool(request: MCPToolRequest): Promise<MCPToolRe
 
       case 'create_draft':
       case 'revise_draft':
-      case 'prepare_chapter_outline': {
+      case 'prepare_chapter_outline':
+      case 'update_timeline': {
         return {
           success: false,
-          error: `NOT_IMPLEMENTED: "${toolName}" requires an interactive BYOK LLM call inside the Novel Agent workspace and cannot run as a local deterministic MCP stub.`,
+          error: `NOT_IMPLEMENTED: "${toolName}" is not executable via this local deterministic MCP connector.`,
         };
       }
       case 'compare_chapter_versions': {

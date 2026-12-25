@@ -216,6 +216,24 @@ function createEmptyCache(): MemoryCache {
 let memoryCache: MemoryCache = createEmptyCache();
 let isInitialized = false;
 
+const storeWriteQueues = new Map<string, Promise<void>>();
+
+function enqueueStoreWrite<T>(queueKey: string, task: () => Promise<T>): Promise<T> {
+  const prev = storeWriteQueues.get(queueKey) ?? Promise.resolve();
+  const result = prev.then(task, task);
+  const tail = result.then(
+    () => undefined,
+    () => undefined
+  );
+  storeWriteQueues.set(queueKey, tail);
+  void tail.finally(() => {
+    if (storeWriteQueues.get(queueKey) === tail) {
+      storeWriteQueues.delete(queueKey);
+    }
+  });
+  return result;
+}
+
 export const resetStorageStateForTests = () => {
   if (dbInstance) {
     try {
@@ -228,6 +246,7 @@ export const resetStorageStateForTests = () => {
   initPromise = null;
   isInitialized = false;
   lastStorageError = null;
+  storeWriteQueues.clear();
   memoryCache = createEmptyCache();
   UsageTracker.resetForTests();
   (Object.keys(sessionApiKeys) as AIProviderId[]).forEach((k) => {
@@ -586,8 +605,10 @@ export const StorageService = {
   },
 
   async saveNovels(novels: Novel[]): Promise<void> {
-    await persistStore('novels', novels, 'all');
-    memoryCache.novels = novels;
+    return enqueueStoreWrite('novels', async () => {
+      await persistStore('novels', novels, 'all');
+      memoryCache.novels = novels;
+    });
   },
 
   getActiveNovelId(): string {
@@ -595,8 +616,10 @@ export const StorageService = {
   },
 
   async setActiveNovelId(id: string): Promise<void> {
-    await persistStore('meta', id, 'activeNovelId');
-    memoryCache.activeNovelId = id;
+    return enqueueStoreWrite('meta:activeNovelId', async () => {
+      await persistStore('meta', id, 'activeNovelId');
+      memoryCache.activeNovelId = id;
+    });
   },
 
   async createProjectBundle(bundle: {
@@ -991,9 +1014,11 @@ export const StorageService = {
   },
 
   async saveStoryBible(bible: StoryBible): Promise<void> {
-    const nextBibles = { ...memoryCache.storyBibles, [bible.novelId]: bible };
-    await persistStore('storyBibles', nextBibles, 'all');
-    memoryCache.storyBibles = nextBibles;
+    return enqueueStoreWrite('storyBibles', async () => {
+      const nextBibles = { ...memoryCache.storyBibles, [bible.novelId]: bible };
+      await persistStore('storyBibles', nextBibles, 'all');
+      memoryCache.storyBibles = nextBibles;
+    });
   },
 
   // --- Characters ---
@@ -1002,9 +1027,11 @@ export const StorageService = {
   },
 
   async saveCharacters(novelId: string, chars: Character[]): Promise<void> {
-    const nextCharacters = { ...memoryCache.characters, [novelId]: chars };
-    await persistStore('characters', nextCharacters, 'all');
-    memoryCache.characters = nextCharacters;
+    return enqueueStoreWrite('characters', async () => {
+      const nextCharacters = { ...memoryCache.characters, [novelId]: chars };
+      await persistStore('characters', nextCharacters, 'all');
+      memoryCache.characters = nextCharacters;
+    });
   },
 
   // --- World Building ---
@@ -1013,9 +1040,11 @@ export const StorageService = {
   },
 
   async saveWorld(novelId: string, items: WorldBuildingItem[]): Promise<void> {
-    const nextWorld = { ...memoryCache.world, [novelId]: items };
-    await persistStore('world', nextWorld, 'all');
-    memoryCache.world = nextWorld;
+    return enqueueStoreWrite('world', async () => {
+      const nextWorld = { ...memoryCache.world, [novelId]: items };
+      await persistStore('world', nextWorld, 'all');
+      memoryCache.world = nextWorld;
+    });
   },
 
   // --- Research ---
@@ -1024,9 +1053,11 @@ export const StorageService = {
   },
 
   async saveResearch(novelId: string, items: ResearchItem[]): Promise<void> {
-    const nextResearch = { ...memoryCache.research, [novelId]: items };
-    await persistStore('research', nextResearch, 'all');
-    memoryCache.research = nextResearch;
+    return enqueueStoreWrite('research', async () => {
+      const nextResearch = { ...memoryCache.research, [novelId]: items };
+      await persistStore('research', nextResearch, 'all');
+      memoryCache.research = nextResearch;
+    });
   },
 
   // --- Timeline ---
@@ -1035,9 +1066,11 @@ export const StorageService = {
   },
 
   async saveTimeline(novelId: string, events: TimelineEvent[]): Promise<void> {
-    const nextTimeline = { ...memoryCache.timeline, [novelId]: events };
-    await persistStore('timeline', nextTimeline, 'all');
-    memoryCache.timeline = nextTimeline;
+    return enqueueStoreWrite('timeline', async () => {
+      const nextTimeline = { ...memoryCache.timeline, [novelId]: events };
+      await persistStore('timeline', nextTimeline, 'all');
+      memoryCache.timeline = nextTimeline;
+    });
   },
 
   // --- Chapters ---
@@ -1046,9 +1079,11 @@ export const StorageService = {
   },
 
   async saveChapters(novelId: string, chapters: Chapter[]): Promise<void> {
-    const nextChapters = { ...memoryCache.chapters, [novelId]: chapters };
-    await persistStore('chapters', nextChapters, 'all');
-    memoryCache.chapters = nextChapters;
+    return enqueueStoreWrite('chapters', async () => {
+      const nextChapters = { ...memoryCache.chapters, [novelId]: chapters };
+      await persistStore('chapters', nextChapters, 'all');
+      memoryCache.chapters = nextChapters;
+    });
   },
 
   // --- Project-Isolated AI Conversations ---
@@ -1057,9 +1092,11 @@ export const StorageService = {
   },
 
   async saveConversations(projectId: string, conversations: Conversation[]): Promise<void> {
-    const nextConversations = { ...memoryCache.conversations, [projectId]: conversations };
-    await persistStore('conversations', nextConversations, 'all');
-    memoryCache.conversations = nextConversations;
+    return enqueueStoreWrite('conversations', async () => {
+      const nextConversations = { ...memoryCache.conversations, [projectId]: conversations };
+      await persistStore('conversations', nextConversations, 'all');
+      memoryCache.conversations = nextConversations;
+    });
   },
 
   // --- Story Intelligence: Canon Facts ---
@@ -1068,9 +1105,11 @@ export const StorageService = {
   },
 
   async saveCanonFacts(projectId: string, facts: CanonFact[]): Promise<void> {
-    const nextCanonFacts = { ...memoryCache.canonFacts, [projectId]: facts };
-    await persistStore('canonFacts', nextCanonFacts, 'all');
-    memoryCache.canonFacts = nextCanonFacts;
+    return enqueueStoreWrite('canonFacts', async () => {
+      const nextCanonFacts = { ...memoryCache.canonFacts, [projectId]: facts };
+      await persistStore('canonFacts', nextCanonFacts, 'all');
+      memoryCache.canonFacts = nextCanonFacts;
+    });
   },
 
   // --- Story Intelligence: Plot Threads ---
@@ -1079,9 +1118,11 @@ export const StorageService = {
   },
 
   async savePlotThreads(projectId: string, threads: PlotThread[]): Promise<void> {
-    const nextPlotThreads = { ...memoryCache.plotThreads, [projectId]: threads };
-    await persistStore('plotThreads', nextPlotThreads, 'all');
-    memoryCache.plotThreads = nextPlotThreads;
+    return enqueueStoreWrite('plotThreads', async () => {
+      const nextPlotThreads = { ...memoryCache.plotThreads, [projectId]: threads };
+      await persistStore('plotThreads', nextPlotThreads, 'all');
+      memoryCache.plotThreads = nextPlotThreads;
+    });
   },
 
   // --- Story Intelligence: Style Profile ---
@@ -1103,9 +1144,11 @@ export const StorageService = {
   },
 
   async saveStyleProfile(profile: StyleProfile): Promise<void> {
-    const nextStyleProfiles = { ...memoryCache.styleProfiles, [profile.projectId]: profile };
-    await persistStore('styleProfiles', nextStyleProfiles, 'all');
-    memoryCache.styleProfiles = nextStyleProfiles;
+    return enqueueStoreWrite('styleProfiles', async () => {
+      const nextStyleProfiles = { ...memoryCache.styleProfiles, [profile.projectId]: profile };
+      await persistStore('styleProfiles', nextStyleProfiles, 'all');
+      memoryCache.styleProfiles = nextStyleProfiles;
+    });
   },
 
   // --- Project Files ---
@@ -1114,9 +1157,11 @@ export const StorageService = {
   },
 
   async saveProjectFiles(projectId: string, files: ProjectFile[]): Promise<void> {
-    const nextFiles = { ...memoryCache.projectFiles, [projectId]: files };
-    await persistStore('projectFiles', nextFiles, 'all');
-    memoryCache.projectFiles = nextFiles;
+    return enqueueStoreWrite('projectFiles', async () => {
+      const nextFiles = { ...memoryCache.projectFiles, [projectId]: files };
+      await persistStore('projectFiles', nextFiles, 'all');
+      memoryCache.projectFiles = nextFiles;
+    });
   },
 
   // --- Writers' Room Roles ---
@@ -1125,8 +1170,10 @@ export const StorageService = {
   },
 
   async saveWriterRoles(roles: WriterRole[]): Promise<void> {
-    await persistStore('writerRoles', roles, 'all');
-    memoryCache.writerRoles = roles;
+    return enqueueStoreWrite('writerRoles', async () => {
+      await persistStore('writerRoles', roles, 'all');
+      memoryCache.writerRoles = roles;
+    });
   },
 
   // --- Session-Only API Keys & Non-Secret Provider Preferences ---
@@ -1162,12 +1209,14 @@ export const StorageService = {
   },
 
   async saveGlobalAIState(state: GlobalAIState): Promise<void> {
-    // Strip any accidental apiKey properties before saving preferences to IndexedDB
-    const sanitized: GlobalAIState = JSON.parse(
-      JSON.stringify(state, (key, value) => (key.toLowerCase().includes('apikey') ? undefined : value))
-    );
-    await persistStore('preferences', sanitized, 'aiState');
-    memoryCache.aiState = sanitized;
+    return enqueueStoreWrite('preferences:aiState', async () => {
+      // Strip any accidental apiKey properties before saving preferences to IndexedDB
+      const sanitized: GlobalAIState = JSON.parse(
+        JSON.stringify(state, (key, value) => (key.toLowerCase().includes('apikey') ? undefined : value))
+      );
+      await persistStore('preferences', sanitized, 'aiState');
+      memoryCache.aiState = sanitized;
+    });
   },
 
   // Legacy AISettings compatibility (strictly session-memory for apiKey)

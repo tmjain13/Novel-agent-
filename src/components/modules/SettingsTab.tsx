@@ -6,6 +6,7 @@ import { useOnlineStatus } from '../../hooks/usePWA';
 import { LocalBridgeService, ConnectorSession, MCPConfig, PendingWriteApproval } from '../../services/mcp/localBridge';
 import { MCPClientService, ExternalMCPConnection } from '../../services/mcp/mcpClient';
 import { A2AAdapter } from '../../services/mcp/a2aAdapter';
+import { PermissionControlCenter } from '../agent/PermissionControlCenter';
 import {
   initGoogleDriveAuthListener,
   signInWithGoogleDriveBYOS,
@@ -1261,6 +1262,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* Phase 3: Universal Capability Registry, Permission Engine & Human Approval Center */}
+      <PermissionControlCenter />
 
       {/* External MCP Client & Connector Registry (Direction B) */}
       <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4">

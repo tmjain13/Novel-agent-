@@ -1,3 +1,10 @@
+import { UntrustedEnvelope } from '../agent/contracts';
+import {
+  formatSafeToolError,
+  sanitizeExternalToolMetadata,
+  wrapUntrustedToolOutput,
+} from '../agent/toolSanitizer';
+
 export interface ExternalMCPTool {
   name: string;
   description: string;
@@ -7,6 +14,8 @@ export interface ExternalMCPTool {
     destructiveHint?: boolean;
     title?: string;
   };
+  securityFlags?: string[];
+  untrustedDescription?: UntrustedEnvelope<string>;
 }
 
 export interface ExternalMCPResource {
@@ -40,12 +49,14 @@ export interface ExternalMCPExecutionResult {
   content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
   isError?: boolean;
   structuredContent?: unknown;
+  untrustedEnvelope?: UntrustedEnvelope<unknown>;
   [key: string]: unknown;
 }
 
 const STORAGE_KEY_EXTERNAL_CONNECTORS = 'novel_agent_external_mcp_connectors';
 const LEGACY_STORAGE_KEY_EXTERNAL_CONNECTORS = 'ai_novel_studio_external_mcp_connectors';
 const DEFAULT_REQUEST_TIMEOUT_MS = 15000;
+const DEFAULT_DISCONNECT_TIMEOUT_MS = 3000;
 const SUPPORTED_MCP_PROTOCOL_VERSION = '2025-03-26';
 
 // Session-only in-memory storage for external MCP bearer tokens / API keys.
@@ -403,7 +414,22 @@ export const MCPClientService = {
 
       const rawTools = toolsRes.result?.tools;
       const tools: ExternalMCPTool[] = Array.isArray(rawTools)
-        ? rawTools.filter((t): t is ExternalMCPTool => Boolean(t && typeof t.name === 'string'))
+        ? rawTools
+            .filter((t): t is ExternalMCPTool => Boolean(t && typeof t.name === 'string' && t.name.trim()))
+            .map((t) => {
+              const sanitized = sanitizeExternalToolMetadata({
+                name: t.name,
+                description: typeof t.description === 'string' ? t.description : '',
+              });
+              return {
+                ...t,
+                name: sanitized.name,
+                description: sanitized.description,
+                securityFlags: sanitized.flags.length > 0 ? sanitized.flags : undefined,
+                untrustedDescription: sanitized.untrustedEnvelope,
+              };
+            })
+            .filter((t) => Boolean(t.name))
         : [];
 
       newConn.status = 'connected';
@@ -489,9 +515,16 @@ export const MCPClientService = {
     if (result.isError) {
       const errText =
         result.content?.find((c) => c.type === 'text' && c.text)?.text || 'External MCP tool returned an error.';
-      throw new Error(errText);
+      throw new Error(formatSafeToolError(errText));
     }
-    return result;
+    const { envelope } = wrapUntrustedToolOutput(
+      `external_mcp:${conn.id}:${toolName}`,
+      result.structuredContent !== undefined ? result.structuredContent : result.content ?? result
+    );
+    return {
+      ...result,
+      untrustedEnvelope: envelope,
+    };
   },
 
   async readExternalResource(
@@ -526,17 +559,20 @@ export const MCPClientService = {
     return res.result || { contents: [] };
   },
 
-  disconnect(connectionId: string): void {
+  disconnect(connectionId: string, options?: { timeoutMs?: number }): void {
     const connectors = this.getConnectors();
     const conn = connectors.find((c) => c.id === connectionId);
     const apiKey = externalSessionCredentials.get(connectionId);
     if (conn?.sessionId && conn.endpoint && typeof fetch === 'function') {
       const headers: Record<string, string> = { 'Mcp-Session-Id': conn.sessionId };
       if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+      const timed = createTimedSignal(options?.timeoutMs ?? DEFAULT_DISCONNECT_TIMEOUT_MS);
       try {
-        void Promise.resolve(fetch(conn.endpoint, { method: 'DELETE', headers })).catch(() => {});
+        void Promise.resolve(fetch(conn.endpoint, { method: 'DELETE', headers, signal: timed.signal }))
+          .catch(() => {})
+          .finally(() => timed.cleanup());
       } catch {
-        // Ignore best-effort cleanup errors
+        timed.cleanup();
       }
     }
     externalSessionCredentials.delete(connectionId);

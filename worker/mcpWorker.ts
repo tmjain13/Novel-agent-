@@ -68,8 +68,8 @@ interface AuthCodeRecord {
 }
 
 interface AccessTokenRecord {
-  accessToken: string;
-  refreshToken: string;
+  tokenHash: string;
+  refreshTokenHash: string;
   familyId: string;
   clientId: string;
   userId: string;
@@ -83,8 +83,8 @@ interface TokenFamilyRecord {
   familyId: string;
   userId: string;
   clientId: string;
-  activeAccessToken: string;
-  activeRefreshToken: string;
+  activeAccessTokenHash: string;
+  activeRefreshTokenHash: string;
   sessionIds: string[];
   revoked: boolean;
 }
@@ -174,6 +174,26 @@ async function sha256Base64Url(input: string): Promise<string> {
   let bin = '';
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export async function hashTokenForKv(token: string): Promise<string> {
+  const data = new TextEncoder().encode(token);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+async function accessTokenKvKey(tokenOrHash: string, alreadyHashed = false): Promise<string> {
+  return `oauth_at:${alreadyHashed ? tokenOrHash : await hashTokenForKv(tokenOrHash)}`;
+}
+
+async function refreshTokenKvKey(tokenOrHash: string, alreadyHashed = false): Promise<string> {
+  return `oauth_rt:${alreadyHashed ? tokenOrHash : await hashTokenForKv(tokenOrHash)}`;
+}
+
+async function usedRefreshTokenKvKey(tokenOrHash: string, alreadyHashed = false): Promise<string> {
+  return `oauth_rt_used:${alreadyHashed ? tokenOrHash : await hashTokenForKv(tokenOrHash)}`;
 }
 
 function base64UrlToBytes(input: string): Uint8Array<ArrayBuffer> {
@@ -441,12 +461,12 @@ async function revokeTokenFamily(kv: KVNamespaceLike, familyId: string): Promise
   if (!rawFam) return;
   const fam = JSON.parse(rawFam) as TokenFamilyRecord;
   fam.revoked = true;
-  if (fam.activeAccessToken) {
-    await kv.delete(`oauth_at:${fam.activeAccessToken}`);
+  if (fam.activeAccessTokenHash) {
+    await kv.delete(await accessTokenKvKey(fam.activeAccessTokenHash, true));
   }
-  if (fam.activeRefreshToken) {
-    await kv.delete(`oauth_rt:${fam.activeRefreshToken}`);
-    await kv.put(`oauth_rt_used:${fam.activeRefreshToken}`, familyId, { expirationTtl: 86400 });
+  if (fam.activeRefreshTokenHash) {
+    await kv.delete(await refreshTokenKvKey(fam.activeRefreshTokenHash, true));
+    await kv.put(await usedRefreshTokenKvKey(fam.activeRefreshTokenHash, true), familyId, { expirationTtl: 86400 });
   }
   for (const sid of fam.sessionIds || []) {
     await kv.delete(`mcp_sess:${sid}`);
@@ -954,9 +974,11 @@ export default {
         const expiresIn = 3600;
         const accessToken = randomBase64Url('mcp_at_', 24);
         const refreshToken = randomBase64Url('mcp_rt_', 24);
+        const accessHash = await hashTokenForKv(accessToken);
+        const refreshHash = await hashTokenForKv(refreshToken);
         const tokenRec: AccessTokenRecord = {
-          accessToken,
-          refreshToken,
+          tokenHash: accessHash,
+          refreshTokenHash: refreshHash,
           familyId: record.familyId,
           clientId: record.clientId,
           userId: record.userId,
@@ -969,13 +991,13 @@ export default {
           familyId: record.familyId,
           userId: record.userId,
           clientId: record.clientId,
-          activeAccessToken: accessToken,
-          activeRefreshToken: refreshToken,
+          activeAccessTokenHash: accessHash,
+          activeRefreshTokenHash: refreshHash,
           sessionIds: [],
           revoked: false,
         };
-        await kv.put(`oauth_at:${accessToken}`, JSON.stringify(tokenRec), { expirationTtl: expiresIn });
-        await kv.put(`oauth_rt:${refreshToken}`, accessToken, { expirationTtl: 86400 });
+        await kv.put(await accessTokenKvKey(accessHash, true), JSON.stringify(tokenRec), { expirationTtl: expiresIn });
+        await kv.put(await refreshTokenKvKey(refreshHash, true), accessHash, { expirationTtl: 86400 });
         await kv.put(`oauth_fam:${record.familyId}`, JSON.stringify(familyRec), { expirationTtl: 86400 });
 
         return jsonResponse(
@@ -998,8 +1020,10 @@ export default {
           return jsonResponse({ error: 'invalid_request', error_description: 'refresh_token is required.' }, 400, cors);
         }
 
+        const refreshHash = await hashTokenForKv(refreshToken);
+
         // Refresh token reuse detection -> revoke entire family
-        const reusedFamilyId = await kv.get(`oauth_rt_used:${refreshToken}`);
+        const reusedFamilyId = await kv.get(await usedRefreshTokenKvKey(refreshHash, true));
         if (reusedFamilyId) {
           await revokeTokenFamily(kv, reusedFamilyId);
           return jsonResponse(
@@ -1012,19 +1036,19 @@ export default {
           );
         }
 
-        const prevAccess = await kv.get(`oauth_rt:${refreshToken}`);
-        if (!prevAccess) {
+        const prevAccessHash = await kv.get(await refreshTokenKvKey(refreshHash, true));
+        if (!prevAccessHash) {
           return jsonResponse({ error: 'invalid_grant', error_description: 'Invalid or revoked refresh token.' }, 400, cors);
         }
-        const rawTok = await kv.get(`oauth_at:${prevAccess}`);
-        await kv.delete(`oauth_rt:${refreshToken}`);
-        await kv.delete(`oauth_at:${prevAccess}`);
+        const rawTok = await kv.get(await accessTokenKvKey(prevAccessHash, true));
+        await kv.delete(await refreshTokenKvKey(refreshHash, true));
+        await kv.delete(await accessTokenKvKey(prevAccessHash, true));
 
         if (!rawTok) {
           return jsonResponse({ error: 'invalid_grant', error_description: 'Session expired.' }, 400, cors);
         }
         const oldRec = JSON.parse(rawTok) as AccessTokenRecord;
-        await kv.put(`oauth_rt_used:${refreshToken}`, oldRec.familyId, { expirationTtl: 86400 });
+        await kv.put(await usedRefreshTokenKvKey(refreshHash, true), oldRec.familyId, { expirationTtl: 86400 });
 
         if (clientId && clientId !== oldRec.clientId) {
           await revokeTokenFamily(kv, oldRec.familyId);
@@ -1040,20 +1064,22 @@ export default {
         const expiresIn = 3600;
         const accessToken = randomBase64Url('mcp_at_', 24);
         const nextRefresh = randomBase64Url('mcp_rt_', 24);
+        const nextAccessHash = await hashTokenForKv(accessToken);
+        const nextRefreshHash = await hashTokenForKv(nextRefresh);
         const nextRec: AccessTokenRecord = {
           ...oldRec,
-          accessToken,
-          refreshToken: nextRefresh,
+          tokenHash: nextAccessHash,
+          refreshTokenHash: nextRefreshHash,
           expiresAt: Date.now() + expiresIn * 1000,
           revoked: false,
         };
         if (fam) {
-          fam.activeAccessToken = accessToken;
-          fam.activeRefreshToken = nextRefresh;
+          fam.activeAccessTokenHash = nextAccessHash;
+          fam.activeRefreshTokenHash = nextRefreshHash;
           await kv.put(`oauth_fam:${oldRec.familyId}`, JSON.stringify(fam), { expirationTtl: 86400 });
         }
-        await kv.put(`oauth_at:${accessToken}`, JSON.stringify(nextRec), { expirationTtl: expiresIn });
-        await kv.put(`oauth_rt:${nextRefresh}`, accessToken, { expirationTtl: 86400 });
+        await kv.put(await accessTokenKvKey(nextAccessHash, true), JSON.stringify(nextRec), { expirationTtl: expiresIn });
+        await kv.put(await refreshTokenKvKey(nextRefreshHash, true), nextAccessHash, { expirationTtl: 86400 });
 
         return jsonResponse(
           {
@@ -1076,20 +1102,21 @@ export default {
       const body = await parseRequestParams(request);
       const token = String(body.token || '');
       if (token) {
-        const rawAt = await kv.get(`oauth_at:${token}`);
+        const tokenHash = await hashTokenForKv(token);
+        const rawAt = await kv.get(await accessTokenKvKey(tokenHash, true));
         if (rawAt) {
           const rec = JSON.parse(rawAt) as AccessTokenRecord;
           await revokeTokenFamily(kv, rec.familyId);
         } else {
-          const linkedAt = await kv.get(`oauth_rt:${token}`);
-          if (linkedAt) {
-            const rawLinkedAt = await kv.get(`oauth_at:${linkedAt}`);
+          const linkedAtHash = await kv.get(await refreshTokenKvKey(tokenHash, true));
+          if (linkedAtHash) {
+            const rawLinkedAt = await kv.get(await accessTokenKvKey(linkedAtHash, true));
             if (rawLinkedAt) {
               const rec = JSON.parse(rawLinkedAt) as AccessTokenRecord;
               await revokeTokenFamily(kv, rec.familyId);
             } else {
-              await kv.delete(`oauth_at:${linkedAt}`);
-              await kv.delete(`oauth_rt:${token}`);
+              await kv.delete(await accessTokenKvKey(linkedAtHash, true));
+              await kv.delete(await refreshTokenKvKey(tokenHash, true));
             }
           }
         }
@@ -1145,8 +1172,24 @@ export default {
         return jsonResponse({ approvalId, status: 'rejected' }, 200, cors);
       }
 
+      if (appr.status !== 'pending') {
+        return jsonResponse(
+          { error: 'invalid_status', error_description: `Approval is already ${appr.status} and cannot be approved again.` },
+          409,
+          cors
+        );
+      }
+
       const body = await parseRequestParams(request);
-      if (body.expectedContentHash && !constantTimeEquals(String(body.expectedContentHash), appr.contentHash)) {
+      const expectedContentHash = typeof body.expectedContentHash === 'string' ? body.expectedContentHash.trim() : '';
+      if (!expectedContentHash) {
+        return jsonResponse(
+          { error: 'missing_content_hash', error_description: 'expectedContentHash is required to approve a write operation.' },
+          400,
+          cors
+        );
+      }
+      if (!constantTimeEquals(expectedContentHash, appr.contentHash)) {
         return jsonResponse(
           { error: 'hash_mismatch', error_description: 'Expected contentHash does not match pending approval payload.' },
           409,
@@ -1186,7 +1229,9 @@ export default {
         );
       }
 
-      const rawTok = await kv.get(`oauth_at:${bearer}`);
+      const bearerHash = await hashTokenForKv(bearer);
+      const bearerKey = await accessTokenKvKey(bearerHash, true);
+      const rawTok = await kv.get(bearerKey);
       if (!rawTok) {
         return jsonResponse(
           { jsonrpc: '2.0', error: { code: -32001, message: 'Invalid, expired, or revoked access token' }, id: null },
@@ -1198,7 +1243,7 @@ export default {
       const rawFam = await kv.get(`oauth_fam:${tokenRec.familyId}`);
       const fam = rawFam ? (JSON.parse(rawFam) as TokenFamilyRecord) : null;
       if (tokenRec.revoked || fam?.revoked || tokenRec.expiresAt <= Date.now()) {
-        await kv.delete(`oauth_at:${bearer}`);
+        await kv.delete(bearerKey);
         return jsonResponse(
           { jsonrpc: '2.0', error: { code: -32001, message: 'Access token expired or revoked' }, id: null },
           401,

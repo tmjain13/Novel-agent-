@@ -10,11 +10,13 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "vitest run src/test",
+    "test:qa-security": "node --test tests/qa-security/*.test.mjs",
     "qa:quick": "node qa-agent/run-qa.mjs --mode=quick",
     "qa:full": "node qa-agent/run-qa.mjs --mode=full",
     "qa:mobile": "node qa-agent/run-qa.mjs --mode=mobile",
     "qa:diagnose": "node qa-agent/diagnose.mjs",
-    "qa:ui": "node qa-agent/dashboard/server.mjs"
+    "qa:ui": "node qa-agent/dashboard/server.mjs",
+    "qa:smoke:prod": "node -e \"import('node:child_process').then(m=>process.exit(m.spawnSync(process.execPath,['node_modules/playwright/cli.js','test','-c','playwright.smoke.config.ts'],{stdio:'inherit',env:{...process.env,QA_PROD_SMOKE:'readonly'}}).status??1))\""
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

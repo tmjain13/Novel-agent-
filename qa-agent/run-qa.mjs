@@ -5,11 +5,12 @@
  * Strictly restricted to approved local/staging origins, synthetic data, and read-only source access.
  * Never edits src/, never pushes to GitHub, never deploys, never logs API keys or manuscript prose.
  */
-import { spawn, execSync } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { buildSanitizedQaEnv, detectBrowserVersion } from './lib/qaSecurity.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPORTS_DIR = path.join(ROOT, 'qa-reports');
@@ -53,7 +54,14 @@ function redactSecrets(input) {
 function detectAppRevision() {
   try {
     if (fs.existsSync(path.join(ROOT, '.git'))) {
-      return execSync('git rev-parse --short HEAD', { cwd: ROOT, encoding: 'utf-8' }).trim();
+      return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+        cwd: ROOT,
+        encoding: 'utf-8',
+        shell: false,
+        timeout: 5000,
+        windowsHide: true,
+        env: buildSanitizedQaEnv(process.env),
+      }).trim();
     }
   } catch {
     // ignore
@@ -64,23 +72,6 @@ function detectAppRevision() {
   } catch {
     return 'local-unknown';
   }
-}
-
-function detectBrowserVersion() {
-  const candidates = [
-    process.env.QA_CHROMIUM_PATH,
-    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
-  ].filter(Boolean);
-  for (const bin of candidates) {
-    if (fs.existsSync(bin)) {
-      try {
-        return execSync(`${bin} --version`, { encoding: 'utf-8' }).trim();
-      } catch {
-        return 'Chromium (detected)';
-      }
-    }
-  }
-  return 'Playwright Chromium';
 }
 
 function flattenSuites(suites, out = []) {
@@ -182,11 +173,22 @@ function runCommand(cmd, args) {
     const child = spawn(cmd, args, {
       cwd: ROOT,
       stdio: 'inherit',
-      env: process.env,
+      shell: false,
+      windowsHide: true,
+      env: buildSanitizedQaEnv(process.env),
     });
     child.on('close', (code) => resolve(code ?? 1));
     child.on('error', () => resolve(1));
   });
+}
+
+async function runPlaywrightTests(pwArgs) {
+  const localPlaywrightCli = path.join(ROOT, 'node_modules', 'playwright', 'cli.js');
+  if (fs.existsSync(localPlaywrightCli)) {
+    return runCommand(process.execPath, [localPlaywrightCli, ...pwArgs]);
+  }
+  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  return runCommand(npxBin, ['playwright', ...pwArgs]);
 }
 
 async function main() {
@@ -196,11 +198,14 @@ async function main() {
 
   if (!fs.existsSync(path.join(ROOT, 'dist', 'index.html'))) {
     console.log('dist/ missing — building production bundle first...');
-    const buildCode = await runCommand('npm', ['run', 'build']);
+    const localViteCli = path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
+    const buildCode = fs.existsSync(localViteCli)
+      ? await runCommand(process.execPath, [localViteCli, 'build'])
+      : await runCommand(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'build']);
     if (buildCode !== 0) process.exit(buildCode);
   }
 
-  const pwArgs = ['playwright', 'test'];
+  const pwArgs = ['test'];
   if (mode === 'quick') {
     pwArgs.push('--project=desktop-chromium', '--grep=@quick');
   } else if (mode === 'mobile') {
@@ -209,7 +214,7 @@ async function main() {
   // mode === 'full' runs both desktop-chromium and mobile-chromium across all suites
 
   console.log(`\n[Novel Agent QA] Mode=${mode} | Permission=Level ${level} | Zero real AI/OAuth calls\n`);
-  const exitCode = await runCommand('npx', pwArgs);
+  const exitCode = await runPlaywrightTests(pwArgs);
 
   let tests = [];
   if (fs.existsSync(RAW_PW_JSON)) {
@@ -237,7 +242,7 @@ async function main() {
   console.log(`Report saved:     qa-reports/latest-report.json`);
 
   if (level === 2) {
-    await runCommand('node', ['qa-agent/diagnose.mjs']);
+    await runCommand(process.execPath, ['qa-agent/diagnose.mjs']);
   }
 
   process.exit(exitCode);

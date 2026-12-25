@@ -11,8 +11,8 @@
   //   { "binding": "MCP_KV", "id": "<YOUR_CLOUDFLARE_KV_NAMESPACE_ID>" }
   // ],
   "vars": {
-    "ALLOWED_ORIGIN": "https://novel-agent.pages.dev",
-    "ALLOWED_ORIGINS": "https://novel-agent.pages.dev",
+    "ALLOWED_ORIGIN": "https://novaka.pages.dev",
+    "ALLOWED_ORIGINS": "https://novaka.pages.dev",
     "FIREBASE_PROJECT_ID": "practical-premise-59v0l",
     "ENABLE_REMOTE_WRITES": "false"
   }

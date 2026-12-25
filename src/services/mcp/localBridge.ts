@@ -25,6 +25,7 @@ export interface ConnectorSession {
 export interface PendingWriteApproval {
   approvalId: string;
   sessionId: string;
+  clientId: string;
   clientName: string;
   requestHash: string;
   request: MCPToolRequest;
@@ -219,20 +220,59 @@ export const LocalBridgeService = {
     return Array.from(pendingApprovals.values()).filter((a) => a.status === 'pending');
   },
 
-  async approveWriteRequest(approvalId: string): Promise<MCPToolResponse> {
+  async approveWriteRequest(
+    approvalId: string,
+    binding?: { expectedSessionId?: string; expectedClientId?: string; expectedRequestHash?: string }
+  ): Promise<MCPToolResponse> {
     const entry = pendingApprovals.get(approvalId);
     if (!entry) {
-      return { success: false, error: 'Approval request not found or expired.' };
+      return { success: false, error: 'Approval request not found, already consumed, or expired.' };
+    }
+    if (entry.status !== 'pending') {
+      pendingApprovals.delete(approvalId);
+      return { success: false, error: 'Approval request is no longer pending.' };
     }
     if (entry.expiresAt <= Date.now()) {
       pendingApprovals.delete(approvalId);
       return { success: false, error: 'Approval request has expired.' };
     }
+    if (binding?.expectedSessionId && entry.sessionId !== binding.expectedSessionId) {
+      return { success: false, error: 'Approval session binding mismatch.' };
+    }
+    if (binding?.expectedClientId && entry.clientId !== binding.expectedClientId) {
+      return { success: false, error: 'Approval client binding mismatch.' };
+    }
+    if (binding?.expectedRequestHash && !constantTimeEqual(binding.expectedRequestHash, entry.requestHash)) {
+      return { success: false, error: 'Approval expected hash mismatch.' };
+    }
+
+    // Revalidate that the originating session is still active, unrevoked, unexpired, and authorized
+    const session = this.getSessions().find((s) => s.sessionId === entry.sessionId);
+    if (!session || session.revoked || session.expiresAt <= Date.now() || !sessionTokenStore.has(session.sessionId)) {
+      pendingApprovals.delete(approvalId);
+      return { success: false, error: 'Originating session is revoked, expired, or no longer active.' };
+    }
+    if (session.scope !== 'read-write') {
+      pendingApprovals.delete(approvalId);
+      return { success: false, error: 'Originating session no longer holds read-write scope.' };
+    }
+    const isWildcard = session.authorizedProjects.includes('*');
+    if (entry.request.toolName === 'create_project' && !isWildcard) {
+      pendingApprovals.delete(approvalId);
+      return { success: false, error: 'Access denied: create_project requires wildcard (*) project authorization.' };
+    }
+    const projectId = entry.request.arguments?.projectId;
+    if (projectId && !isWildcard && !session.authorizedProjects.includes(String(projectId))) {
+      pendingApprovals.delete(approvalId);
+      return { success: false, error: `Access denied: Project "${projectId}" is outside authorized session scope.` };
+    }
+
     const currentHash = await hashMCPToolRequest(entry.request);
     if (!constantTimeEqual(currentHash, entry.requestHash)) {
       pendingApprovals.delete(approvalId);
       return { success: false, error: 'Approval payload hash mismatch.' };
     }
+    // Consume atomically BEFORE executing async write so concurrent or failed executions cannot replay it
     if (!pendingApprovals.delete(approvalId)) {
       return { success: false, error: 'Approval already consumed.' };
     }
@@ -308,32 +348,22 @@ export const LocalBridgeService = {
     }
 
     if (config.requireExplicitApprovalForWrite && MCP_MUTATING_WRITE_TOOLS.has(request.toolName)) {
-      const requestHash = await hashMCPToolRequest(request);
       if (request.approvalId) {
-        const entry = pendingApprovals.get(request.approvalId);
-        if (
-          entry &&
-          entry.status === 'approved' &&
-          entry.sessionId === session.sessionId &&
-          entry.expiresAt > Date.now() &&
-          constantTimeEqual(entry.requestHash, requestHash)
-        ) {
-          pendingApprovals.delete(request.approvalId);
-          return executeMCPTool(request);
-        }
         return {
           success: false,
-          error: 'Approval invalid, expired, or request payload modified after approval.',
+          error: 'Approval invalid, expired, already consumed, or cannot be replayed by a remote client.',
         };
       }
+      const requestHash = await hashMCPToolRequest(request);
       const previewDiff = previewMCPWriteOperation(request);
       const approvalId = generateSecureRandomToken('appr-', 12);
       pendingApprovals.set(approvalId, {
         approvalId,
         sessionId: session.sessionId,
+        clientId: session.clientId,
         clientName: session.clientName,
         requestHash,
-        request,
+        request: structuredClone ? structuredClone(request) : JSON.parse(JSON.stringify(request)),
         previewDiff,
         createdAt: Date.now(),
         expiresAt: Date.now() + 10 * 60 * 1000,

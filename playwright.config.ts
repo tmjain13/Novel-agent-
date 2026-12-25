@@ -1,33 +1,12 @@
 import { defineConfig, devices } from '@playwright/test';
-import fs from 'node:fs';
-
-function detectChromiumExecutable(): string | undefined {
-  const candidates = [
-    process.env.QA_CHROMIUM_PATH,
-    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
-  ].filter((v): v is string => Boolean(v));
-  for (const p of candidates) {
-    if (fs.existsSync(p)) return p;
-  }
-  return undefined;
-}
+import {
+  detectChromiumExecutable,
+  validateLocalQaBaseUrl,
+} from './qa-agent/lib/qaSecurity.mjs';
 
 const CHROMIUM_EXECUTABLE = detectChromiumExecutable();
 const PREVIEW_PORT = Number(process.env.QA_PREVIEW_PORT || 4173);
-const BASE_URL = process.env.QA_BASE_URL || `http://127.0.0.1:${PREVIEW_PORT}`;
-
-// Strict origin allowlist: refuse running automated QA against unknown external hosts
-const parsedBase = new URL(BASE_URL);
-const isAllowedOrigin =
-  (parsedBase.protocol === 'http:' &&
-    (parsedBase.hostname === '127.0.0.1' || parsedBase.hostname === 'localhost')) ||
-  (parsedBase.protocol === 'https:' && parsedBase.hostname === 'novaka.pages.dev');
-
-if (!isAllowedOrigin) {
-  throw new Error(
-    `QA blocked: QA_BASE_URL (${BASE_URL}) is not an approved local or staging origin (localhost, 127.0.0.1, or https://novaka.pages.dev).`
-  );
-}
+const BASE_URL = validateLocalQaBaseUrl(process.env.QA_BASE_URL, PREVIEW_PORT);
 
 export default defineConfig({
   testDir: './tests/e2e',

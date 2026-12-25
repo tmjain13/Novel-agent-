@@ -4,7 +4,7 @@
  *
  * Usage:
  *   WORKER_URL="https://novel-agent-mcp.<subdomain>.workers.dev" \
- *   ALLOWED_ORIGIN="https://novel-agent.pages.dev" \
+ *   ALLOWED_ORIGIN="https://novaka.pages.dev" \
  *   node scripts/smoke-test-mcp.mjs
  *
  * Optional authenticated end-to-end OAuth 2.1 + MCP check:
@@ -17,7 +17,7 @@
 import crypto from 'node:crypto';
 
 const WORKER_URL = (process.env.WORKER_URL || '').replace(/\/$/, '');
-const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'https://novel-agent.pages.dev';
+const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || 'https://novaka.pages.dev';
 const FIREBASE_ID_TOKEN = process.env.FIREBASE_ID_TOKEN || '';
 const AUTHORIZED_PROJECTS = (process.env.AUTHORIZED_PROJECTS || 'smoke-test-project')
   .split(',')
