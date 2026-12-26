@@ -1,0 +1,35 @@
+{
+  // Isolated STAGING Wrangler configuration for Novel Agent Phase 5.4.
+  // DO NOT modify production `wrangler.jsonc` or invent binding IDs!
+  // Note: Staging uses D1 exclusively — no KV namespace is required.
+  //
+  // Provision staging resources manually AFTER explicit user approval:
+  //   1. npx wrangler d1 create novel-agent-staging
+  //   2. Apply schema:
+  //        npx wrangler d1 execute novel-agent-staging --remote --file=worker/db/schema.sql
+  //   3. Configure secrets securely (never paste into files or chat):
+  //        openssl rand -base64 32   # exact 32-byte base64 key
+  //        npx wrangler secret put TOKEN_ENCRYPTION_KEY --config wrangler.staging.jsonc
+  //        npx wrangler secret put GOOGLE_OAUTH_CLIENT_ID --config wrangler.staging.jsonc
+  //   4. Replace the placeholder D1 ID below with the REAL ID returned by Cloudflare.
+  //   5. Deploy ONLY staging:
+  //        npx wrangler deploy --config wrangler.staging.jsonc
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "novel-agent-mcp-staging",
+  "main": "worker/stagingEntry.ts",
+  "compatibility_date": "2025-03-01",
+  "workers_dev": true,
+  "vars": {
+    "ENVIRONMENT": "staging",
+    "ALLOWED_ORIGINS": "https://novaka.pages.dev",
+    "ENABLE_REMOTE_WRITES": "false"
+  }
+  // Uncomment and fill with real staging D1 ID after provisioning:
+  // "d1_databases": [
+  //   {
+  //     "binding": "DB",
+  //     "database_name": "novel-agent-staging",
+  //     "database_id": "<PROVISIONED_STAGING_D1_DATABASE_ID>"
+  //   }
+  // ]
+}

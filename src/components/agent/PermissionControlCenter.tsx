@@ -8,7 +8,9 @@ import {
   CheckCircle2,
   XCircle,
   RefreshCw,
+  Globe,
 } from 'lucide-react';
+import { UniversalConnectionCenter } from './UniversalConnectionCenter';
 import { AgentAuditEventType, AgentAuditRecord, defaultAgentAuditLog } from '../../services/agent/agentAuditLog';
 import {
   createHumanApprovalContext,
@@ -62,7 +64,7 @@ import {
   registerOpenApiConnectorFromJson,
 } from '../../services/connectors/phase4Registry';
 
-type ControlTab = 'services' | 'capabilities' | 'permissions' | 'approvals' | 'history';
+type ControlTab = 'services' | 'connections' | 'capabilities' | 'permissions' | 'approvals' | 'history';
 
 const LOCAL_USER_ID = 'local_user';
 
@@ -392,6 +394,7 @@ export const PermissionControlCenter: React.FC = () => {
 
   const tabs: Array<{ id: ControlTab; label: string; icon: React.ReactNode; badge?: number }> = [
     { id: 'services', label: 'Connected Services', icon: <Plug className="w-3.5 h-3.5" />, badge: connectors.length },
+    { id: 'connections', label: 'AI Hosts & Identity', icon: <Globe className="w-3.5 h-3.5" /> },
     { id: 'capabilities', label: 'Capability Explorer', icon: <Layers className="w-3.5 h-3.5" />, badge: capabilities.length },
     { id: 'permissions', label: 'Permission Center', icon: <KeyRound className="w-3.5 h-3.5" />, badge: grants.filter((g) => !g.revokedAt && g.expiresAt > Date.now()).length },
     { id: 'approvals', label: 'Approval Center', icon: <ShieldCheck className="w-3.5 h-3.5" />, badge: approvals.length },
@@ -465,6 +468,11 @@ export const PermissionControlCenter: React.FC = () => {
         <div className="text-xs text-zinc-500 py-4">Loading local execution registry…</div>
       ) : (
         <div className="space-y-3">
+          {/* 0. Universal Connection Center (Account, AI Hosts, 3-Layer Security) */}
+          {activeTab === 'connections' && (
+            <UniversalConnectionCenter onOpenLocalCompanion={() => setActiveTab('services')} />
+          )}
+
           {/* 1. Connected Services */}
           {activeTab === 'services' && (
             <div className="space-y-2">
