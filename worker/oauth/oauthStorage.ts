@@ -4,6 +4,7 @@ import {
   AuthorizationCodeRecord,
   ConsentAuditRecord,
   McpClientGrantRecord,
+  OAuthAuthTransactionRecord,
   OAuthClientRecord,
   PendingLocalExecutionRequest,
   RefreshFamilyRecord,
@@ -85,6 +86,10 @@ export interface OAuthStorage {
   revokeRefreshFamily(familyId: string, reason: string, now: number): Promise<void>;
   saveCsrfToken(token: string, userId: string, expiresAt: number): Promise<void>;
   consumeCsrfToken(token: string, userId: string, now: number): Promise<boolean>;
+  saveAuthTransaction(tx: OAuthAuthTransactionRecord): Promise<void>;
+  getAuthTransaction(txHash: string): Promise<OAuthAuthTransactionRecord | null>;
+  bindAuthTransactionUser(txHash: string, userId: string, now: number): Promise<boolean>;
+  consumeAuthTransaction(txHash: string, userId: string, now: number): Promise<boolean>;
   saveGrant(grant: McpClientGrantRecord): Promise<void>;
   listGrantsForUser(userId: string): Promise<McpClientGrantRecord[]>;
   revokeGrant(userId: string, grantId: string, now: number): Promise<McpClientGrantRecord | null>;
@@ -144,6 +149,7 @@ export class InMemoryOAuthStorage implements OAuthStorage {
   private readonly families = new Map<string, RefreshFamilyRecord>();
   private readonly refreshHashToFamily = new Map<string, string>();
   private readonly csrf = new Map<string, { userId: string; expiresAt: number }>();
+  private readonly authTransactions = new Map<string, OAuthAuthTransactionRecord>();
   private readonly grants = new Map<string, McpClientGrantRecord>();
   private readonly consents: ConsentAuditRecord[] = [];
   private readonly audits: AuditMetadataRecord[] = [];
@@ -285,6 +291,29 @@ export class InMemoryOAuthStorage implements OAuthStorage {
     if (!entry) return false;
     this.csrf.delete(token);
     return entry.userId === userId && entry.expiresAt > now;
+  }
+
+  async saveAuthTransaction(tx: OAuthAuthTransactionRecord): Promise<void> {
+    this.authTransactions.set(tx.txHash, { ...tx, scopes: [...tx.scopes] });
+  }
+  async getAuthTransaction(txHash: string): Promise<OAuthAuthTransactionRecord | null> {
+    const tx = this.authTransactions.get(txHash);
+    return tx ? { ...tx, scopes: [...tx.scopes] } : null;
+  }
+  async bindAuthTransactionUser(txHash: string, userId: string, now: number): Promise<boolean> {
+    const tx = this.authTransactions.get(txHash);
+    if (!tx || tx.consumedAt !== null || tx.expiresAt <= now) return false;
+    if (tx.userId !== null && tx.userId !== userId) return false;
+    tx.userId = userId;
+    return true;
+  }
+  async consumeAuthTransaction(txHash: string, userId: string, now: number): Promise<boolean> {
+    const tx = this.authTransactions.get(txHash);
+    if (!tx || tx.consumedAt !== null || tx.expiresAt <= now) return false;
+    if (tx.userId !== null && tx.userId !== userId) return false;
+    tx.userId = userId;
+    tx.consumedAt = now;
+    return true;
   }
 
   async saveGrant(grant: McpClientGrantRecord): Promise<void> {

@@ -166,9 +166,121 @@ export interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+const MAX_ACTION_LEN = 64;
+const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const WELL_FORMED_BEARER_RE = /^[A-Za-z0-9\-._~+/=]{16,256}$/;
+const DEFAULT_UNAUTH_BUCKET_LIMIT = 30;
+const DEFAULT_UNAUTH_GLOBAL_LIMIT = 300;
+const DEFAULT_UNAUTH_WINDOW_MS = 60_000;
+const DEFAULT_UNAUTH_AUDIT_INTERVAL_MS = 60_000;
+const DEFAULT_MAX_LIMITER_KEYS = 512;
+
+export function sanitizeAuditAction(rawAction: string): string {
+  const cleaned = String(rawAction || 'unknown')
+    .replace(/[^A-Za-z0-9._:/-]/g, '_')
+    .slice(0, MAX_ACTION_LEN);
+  return cleaned || 'unknown';
+}
+
+export function sanitizeRequestId(rawRequestId?: string): string {
+  if (typeof rawRequestId === 'string' && SAFE_REQUEST_ID_RE.test(rawRequestId.trim())) {
+    return rawRequestId.trim();
+  }
+  return randomOpaqueToken('req_', 8);
+}
+
+/**
+ * Bounded per-isolate sliding-window rate limiter.
+ * - Caps tracked bucket keys at `maxKeys` and routes overflow to a fixed `__overflow__` bucket
+ *   so attackers cannot allocate unbounded memory or create unlimited rate-limit keys.
+ * - Note: Per-isolate only; pair with Cloudflare WAF Rate Limiting Rules at the edge for
+ *   global multi-PoP coordination.
+ */
+export class BoundedMemoryRateLimiter {
+  private readonly buckets = new Map<string, { windowStart: number; count: number }>();
+  private readonly maxKeys: number;
+  private readonly windowMs: number;
+  private readonly maxPerBucket: number;
+  private readonly maxGlobal: number;
+  private globalWindowStart = 0;
+  private globalCount = 0;
+
+  constructor(options?: {
+    maxKeys?: number;
+    windowMs?: number;
+    maxPerBucket?: number;
+    maxGlobal?: number;
+  }) {
+    this.maxKeys = options?.maxKeys ?? DEFAULT_MAX_LIMITER_KEYS;
+    this.windowMs = options?.windowMs ?? DEFAULT_UNAUTH_WINDOW_MS;
+    this.maxPerBucket = options?.maxPerBucket ?? DEFAULT_UNAUTH_BUCKET_LIMIT;
+    this.maxGlobal = options?.maxGlobal ?? DEFAULT_UNAUTH_GLOBAL_LIMIT;
+  }
+
+  check(
+    bucketKey: string,
+    now: number
+  ): { allowed: boolean; reason?: 'bucket_limit' | 'global_limit'; retryAfterSeconds?: number } {
+    if (now - this.globalWindowStart >= this.windowMs || this.globalWindowStart === 0) {
+      this.globalWindowStart = now;
+      this.globalCount = 0;
+    }
+    this.globalCount += 1;
+    if (this.globalCount > this.maxGlobal) {
+      const remainingMs = Math.max(1000, this.windowMs - (now - this.globalWindowStart));
+      return { allowed: false, reason: 'global_limit', retryAfterSeconds: Math.ceil(remainingMs / 1000) };
+    }
+
+    const safeKey = bucketKey ? bucketKey.slice(0, 64) : 'anonymous';
+    let key = safeKey;
+    if (!this.buckets.has(key) && this.buckets.size >= this.maxKeys) {
+      // Evict expired entries first; if still full, fold into fixed overflow bucket.
+      for (const [k, v] of this.buckets.entries()) {
+        if (now - v.windowStart >= this.windowMs) {
+          this.buckets.delete(k);
+        }
+      }
+      if (this.buckets.size >= this.maxKeys) {
+        key = '__overflow__';
+      }
+    }
+
+    const entry = this.buckets.get(key);
+    if (!entry || now - entry.windowStart >= this.windowMs) {
+      this.buckets.set(key, { windowStart: now, count: 1 });
+      return { allowed: true };
+    }
+    entry.count += 1;
+    if (entry.count > this.maxPerBucket) {
+      const remainingMs = Math.max(1000, this.windowMs - (now - entry.windowStart));
+      return { allowed: false, reason: 'bucket_limit', retryAfterSeconds: Math.ceil(remainingMs / 1000) };
+    }
+    return { allowed: true };
+  }
+
+  getTrackedKeyCount(): number {
+    return this.buckets.size;
+  }
+
+  reset(): void {
+    this.buckets.clear();
+    this.globalWindowStart = 0;
+    this.globalCount = 0;
+  }
+}
+
+export interface UnauthRejectionTelemetry {
+  totalRejected: number;
+  byReason: Record<string, number>;
+  lastWindowStart: number;
+  sampledAuditWrites: number;
+}
+
 /**
  * Provider-independent Remote MCP Streamable HTTP platform handler.
  * Enforces:
+ * - Bounded pre-auth abuse control & rate limiting before expensive D1 token lookups.
+ * - Sampled/bounded unauthenticated rejection telemetry (never 1 D1 audit row per invalid probe).
  * - OAuth 2.1 token validation + audience + scope check.
  * - Defense-in-depth PermissionEngine evaluation (OAuth scope never overrides policy).
  * - Hard ENABLE_REMOTE_WRITES=false gate on mutating remote tools.
@@ -182,7 +294,16 @@ export class RemoteMcpPlatformServer {
   private readonly enableRemoteWrites: boolean;
   private readonly permissionCheck?: PermissionEngineHook;
   private readonly rateLimitPerMinute: number;
+  private readonly unauthLimiter: BoundedMemoryRateLimiter;
+  private readonly unauthAuditIntervalMs: number;
+  private readonly maxUnauthAuditWritesPerWindow: number;
   private readonly nowFn: () => number;
+  private unauthAuditWindowStart = 0;
+  private unauthAuditWritesInWindow = 0;
+  private totalUnauthRejected = 0;
+  private sampledAuditWritesTotal = 0;
+  private readonly unauthByReason = new Map<string, number>();
+  private readonly authRateLimitAuditWindows = new Map<string, number>();
 
   constructor(options: {
     oauth: NovelOAuth21Server;
@@ -191,6 +312,12 @@ export class RemoteMcpPlatformServer {
     enableRemoteWrites?: boolean;
     permissionCheck?: PermissionEngineHook;
     rateLimitPerMinute?: number;
+    unauthRateLimitPerBucket?: number;
+    unauthGlobalLimitPerWindow?: number;
+    unauthWindowMs?: number;
+    unauthAuditIntervalMs?: number;
+    maxUnauthAuditWritesPerWindow?: number;
+    unauthLimiter?: BoundedMemoryRateLimiter;
     now?: () => number;
   }) {
     this.oauth = options.oauth;
@@ -199,7 +326,81 @@ export class RemoteMcpPlatformServer {
     this.enableRemoteWrites = options.enableRemoteWrites === true;
     this.permissionCheck = options.permissionCheck;
     this.rateLimitPerMinute = options.rateLimitPerMinute ?? 60;
+    this.unauthLimiter =
+      options.unauthLimiter ??
+      new BoundedMemoryRateLimiter({
+        maxKeys: DEFAULT_MAX_LIMITER_KEYS,
+        windowMs: options.unauthWindowMs ?? DEFAULT_UNAUTH_WINDOW_MS,
+        maxPerBucket: options.unauthRateLimitPerBucket ?? DEFAULT_UNAUTH_BUCKET_LIMIT,
+        maxGlobal: options.unauthGlobalLimitPerWindow ?? DEFAULT_UNAUTH_GLOBAL_LIMIT,
+      });
+    this.unauthAuditIntervalMs = options.unauthAuditIntervalMs ?? DEFAULT_UNAUTH_AUDIT_INTERVAL_MS;
+    this.maxUnauthAuditWritesPerWindow = options.maxUnauthAuditWritesPerWindow ?? 1;
     this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  getUnauthRejectionTelemetry(): UnauthRejectionTelemetry {
+    const byReason: Record<string, number> = {};
+    for (const [k, v] of this.unauthByReason.entries()) {
+      byReason[k] = v;
+    }
+    return {
+      totalRejected: this.totalUnauthRejected,
+      byReason,
+      lastWindowStart: this.unauthAuditWindowStart,
+      sampledAuditWrites: this.sampledAuditWritesTotal,
+    };
+  }
+
+  private async recordSampledUnauthEvent(reasonCode: string, requestId: string, now: number): Promise<void> {
+    const safeReason = sanitizeAuditAction(reasonCode);
+    this.totalUnauthRejected += 1;
+    // Bound distinct reason keys so attackers cannot inflate in-memory map size.
+    const trackedReason = this.unauthByReason.has(safeReason) || this.unauthByReason.size < 16 ? safeReason : 'other';
+    this.unauthByReason.set(trackedReason, (this.unauthByReason.get(trackedReason) ?? 0) + 1);
+
+    if (this.maxUnauthAuditWritesPerWindow <= 0) {
+      return;
+    }
+    if (this.unauthAuditWindowStart === 0 || now - this.unauthAuditWindowStart >= this.unauthAuditIntervalMs) {
+      this.unauthAuditWindowStart = now;
+      this.unauthAuditWritesInWindow = 0;
+    }
+    if (this.unauthAuditWritesInWindow >= this.maxUnauthAuditWritesPerWindow) {
+      return;
+    }
+    this.unauthAuditWritesInWindow += 1;
+    this.sampledAuditWritesTotal += 1;
+    await this.storage.recordAudit({
+      auditId: randomOpaqueToken('aud_', 8),
+      requestId,
+      userId: null,
+      clientId: null,
+      layer: 'ai_host',
+      action: 'mcp:auth_rejected',
+      outcome: 'denied',
+      reasonCode: trackedReason,
+      createdAt: now,
+    });
+  }
+
+  private shouldWriteAuthRateLimitAudit(key: string, now: number): boolean {
+    const prev = this.authRateLimitAuditWindows.get(key);
+    if (prev !== undefined && now - prev < 60_000) {
+      return false;
+    }
+    if (this.authRateLimitAuditWindows.size >= DEFAULT_MAX_LIMITER_KEYS) {
+      for (const [k, ts] of this.authRateLimitAuditWindows.entries()) {
+        if (now - ts >= 60_000) {
+          this.authRateLimitAuditWindows.delete(k);
+        }
+      }
+      if (this.authRateLimitAuditWindows.size >= DEFAULT_MAX_LIMITER_KEYS) {
+        return false;
+      }
+    }
+    this.authRateLimitAuditWindows.set(key, now);
+    return true;
   }
 
   private jsonRpcError(id: string | number | null | undefined, code: number, message: string, data?: unknown) {
@@ -215,8 +416,10 @@ export class RemoteMcpPlatformServer {
     expectedAudience?: string;
     request: JsonRpcRequest;
     requestId?: string;
+    /** Optional hashed, non-PII client bucket key for bounded pre-auth throttling (never raw IP). */
+    clientBucketKey?: string;
   }): Promise<{ httpStatus: number; body: Record<string, unknown> | null; requestId: string }> {
-    const requestId = input.requestId ?? randomOpaqueToken('req_', 8);
+    const requestId = sanitizeRequestId(input.requestId);
     const now = this.nowFn();
     const rawReq = input.request as unknown as Record<string, unknown> | null;
     const rpcId = rawReq && 'id' in rawReq ? (rawReq.id as string | number | null) : null;
@@ -229,23 +432,47 @@ export class RemoteMcpPlatformServer {
       };
     }
 
-    // 1. Validate OAuth 2.1 Bearer token (never trusts client-supplied userId)
+    const token = typeof input.bearerToken === 'string' ? input.bearerToken.trim() : '';
+    const bucketKey = input.clientBucketKey ? input.clientBucketKey.slice(0, 32) : 'direct';
+
+    // 1. Cheap pre-auth shape check & bounded in-memory limiter BEFORE any D1 token lookup or audit write.
+    if (!token || !WELL_FORMED_BEARER_RE.test(token)) {
+      const rl = this.unauthLimiter.check(bucketKey, now);
+      if (!rl.allowed) {
+        return {
+          httpStatus: 429,
+          requestId,
+          body: this.jsonRpcError(rpcId, -32005, 'Too many unauthenticated requests. Retry shortly.', { requestId }),
+        };
+      }
+      await this.recordSampledUnauthEvent(token ? 'malformed_token' : 'missing_token', requestId, now);
+      return {
+        httpStatus: 401,
+        requestId,
+        body: this.jsonRpcError(rpcId, -32001, 'Missing or malformed Bearer access token.', {
+          code: 'invalid_token',
+          requestId,
+        }),
+      };
+    }
+
+    // 2. Validate OAuth 2.1 Bearer token (never trusts client-supplied userId)
     let auth;
     try {
-      auth = await this.oauth.validateAccessToken(input.bearerToken, input.expectedAudience);
+      auth = await this.oauth.validateAccessToken(token, input.expectedAudience);
     } catch (err) {
       const e = err instanceof OAuth21Error ? err : new OAuth21Error('invalid_token', 'Unauthorized', 401);
-      await this.storage.recordAudit({
-        auditId: randomOpaqueToken('aud_', 8),
-        requestId,
-        userId: null,
-        clientId: null,
-        layer: 'ai_host',
-        action: `mcp:${String(input.request?.method ?? 'unknown')}`,
-        outcome: 'denied',
-        reasonCode: e.errorCode,
-        createdAt: now,
-      });
+      const rl = this.unauthLimiter.check(bucketKey, now);
+      await this.recordSampledUnauthEvent(e.errorCode, requestId, now);
+      if (!rl.allowed) {
+        return {
+          httpStatus: 429,
+          requestId,
+          body: this.jsonRpcError(rpcId, -32005, 'Too many invalid authentication attempts. Retry shortly.', {
+            requestId,
+          }),
+        };
+      }
       return {
         httpStatus: e.httpStatus,
         requestId,
@@ -253,25 +480,28 @@ export class RemoteMcpPlatformServer {
       };
     }
 
-    // 2. Per-user + per-client rate limiting
+    // 3. Per-user + per-client durable D1 rate limiting (only for verified tokens)
+    const rateKey = `mcp:${auth.userId}:${auth.clientId}`;
     const withinLimit = await this.storage.checkRateLimit(
-      `mcp:${auth.userId}:${auth.clientId}`,
+      rateKey,
       this.rateLimitPerMinute,
       60_000,
       now
     );
     if (!withinLimit) {
-      await this.storage.recordAudit({
-        auditId: randomOpaqueToken('aud_', 8),
-        requestId,
-        userId: auth.userId,
-        clientId: auth.clientId,
-        layer: 'ai_host',
-        action: `mcp:${String(input.request?.method ?? 'unknown')}`,
-        outcome: 'rate_limited',
-        reasonCode: 'RATE_LIMIT_EXCEEDED',
-        createdAt: now,
-      });
+      if (this.shouldWriteAuthRateLimitAudit(rateKey, now)) {
+        await this.storage.recordAudit({
+          auditId: randomOpaqueToken('aud_', 8),
+          requestId,
+          userId: auth.userId,
+          clientId: auth.clientId,
+          layer: 'ai_host',
+          action: sanitizeAuditAction(`mcp:${String(input.request?.method ?? 'unknown')}`),
+          outcome: 'rate_limited',
+          reasonCode: 'RATE_LIMIT_EXCEEDED',
+          createdAt: now,
+        });
+      }
       return {
         httpStatus: 429,
         requestId,

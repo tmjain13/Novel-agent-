@@ -15,9 +15,11 @@ import {
 } from './oauthTypes.ts';
 
 export const OAUTH_CONSENT_VERSION = 'phase5.2-v1';
+const AUTH_TX_TTL_MS = 5 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 2 * 60 * 1000;
 const ACCESS_TOKEN_TTL_MS = 15 * 60 * 1000;
 const REFRESH_TOKEN_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const SAFE_TX_ID_RE = /^nvtx_[A-Za-z0-9\-_]{16,128}$/;
 
 export function validateRedirectUri(rawUri: string): string {
   if (!rawUri || typeof rawUri !== 'string' || rawUri.length > 512) {
@@ -125,7 +127,7 @@ export class NovelOAuth21Server {
       code_challenge_methods_supported: ['S256'],
       token_endpoint_auth_methods_supported: ['none'],
       scopes_supported: [...GRANULAR_SCOPES],
-      client_id_metadata_document_supported: true,
+      client_id_metadata_document_supported: false,
     };
   }
 
@@ -160,7 +162,12 @@ export class NovelOAuth21Server {
     const scopes = input.scope ? parseAndValidateScopes(input.scope) : ['profile:read', 'capabilities:discover', 'tasks:read'];
     let clientUri: string | null = null;
     if (input.client_uri) {
-      const parsed = new URL(input.client_uri);
+      let parsed: URL;
+      try {
+        parsed = new URL(input.client_uri);
+      } catch {
+        throw new OAuth21Error('invalid_client_metadata', 'Malformed client_uri.');
+      }
       if (parsed.protocol !== 'https:' && parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
         throw new OAuth21Error('invalid_client_metadata', 'client_uri must use HTTPS.');
       }
@@ -189,7 +196,7 @@ export class NovelOAuth21Server {
     return token;
   }
 
-  async prepareConsentScreen(input: {
+  private async validateAuthorizationParams(input: {
     clientId: string;
     redirectUri: string;
     responseType: string;
@@ -199,16 +206,27 @@ export class NovelOAuth21Server {
     state: string;
     resource?: string;
     nonce?: string;
-    userId: string;
-  }) {
+  }): Promise<{
+    client: OAuthClientRecord;
+    validatedRedirect: string;
+    scopes: string[];
+    audience: string;
+    nonce: string | null;
+  }> {
     if (input.responseType !== 'code') {
       throw new OAuth21Error('unsupported_response_type', 'Only response_type=code is supported.');
     }
-    if (input.codeChallengeMethod !== 'S256' || !input.codeChallenge || input.codeChallenge.length < 43) {
+    if (
+      input.codeChallengeMethod !== 'S256' ||
+      !input.codeChallenge ||
+      input.codeChallenge.length < 43 ||
+      input.codeChallenge.length > 128 ||
+      !/^[A-Za-z0-9\-_]+$/.test(input.codeChallenge)
+    ) {
       throw new OAuth21Error('invalid_request', 'PKCE with S256 code_challenge is mandatory.');
     }
-    if (!input.state || input.state.length < 8) {
-      throw new OAuth21Error('invalid_request', 'State parameter (min 8 chars) is required for CSRF protection.');
+    if (!input.state || input.state.length < 8 || input.state.length > 256) {
+      throw new OAuth21Error('invalid_request', 'State parameter (8–256 chars) is required for CSRF protection.');
     }
     const client = await this.storage.getClient(input.clientId);
     if (!client) {
@@ -223,6 +241,150 @@ export class NovelOAuth21Server {
     if (audience !== this.mcpResourceAudience) {
       throw new OAuth21Error('invalid_target', `Unsupported resource audience "${audience}".`);
     }
+    const nonce = input.nonce ? input.nonce.slice(0, 256) : null;
+    return { client, validatedRedirect, scopes, audience, nonce };
+  }
+
+  /**
+   * Validates the full authorization request FIRST, then stores a short-lived, single-use
+   * opaque transaction ID (SHA-256 hashed in storage) for safe login handoff.
+   * Never creates a transaction for invalid/malformed/unregistered client requests.
+   */
+  async createLoginHandoffTransaction(input: {
+    clientId: string;
+    redirectUri: string;
+    responseType: string;
+    codeChallenge: string;
+    codeChallengeMethod: string;
+    scope: string;
+    state: string;
+    resource?: string;
+    nonce?: string;
+  }): Promise<{
+    txId: string;
+    clientName: string;
+    clientOrigin: string;
+    scopes: string[];
+    hasMutatingScopes: boolean;
+    expiresAt: number;
+    expiresInSeconds: number;
+  }> {
+    const validated = await this.validateAuthorizationParams(input);
+    const now = this.nowFn();
+    const txId = randomOpaqueToken('nvtx_', 24);
+    const txHash = await sha256Hex(txId);
+    const expiresAt = now + AUTH_TX_TTL_MS;
+
+    await this.storage.saveAuthTransaction({
+      txHash,
+      clientId: validated.client.clientId,
+      redirectUri: validated.validatedRedirect,
+      codeChallenge: input.codeChallenge,
+      codeChallengeMethod: 'S256',
+      scopes: validated.scopes,
+      state: input.state,
+      resourceAudience: validated.audience,
+      nonce: validated.nonce,
+      userId: null,
+      createdAt: now,
+      expiresAt,
+      consumedAt: null,
+    });
+
+    return {
+      txId,
+      clientName: validated.client.clientName,
+      clientOrigin: validated.client.clientUri ?? new URL(validated.validatedRedirect).origin,
+      scopes: validated.scopes,
+      hasMutatingScopes: validated.scopes.some((s) => MUTATING_SCOPES.has(s)),
+      expiresAt,
+      expiresInSeconds: Math.floor(AUTH_TX_TTL_MS / 1000),
+    };
+  }
+
+  async getLoginHandoffPreview(txId: string): Promise<{
+    clientName: string;
+    clientOrigin: string;
+    scopes: string[];
+    hasMutatingScopes: boolean;
+    expiresAt: number;
+  }> {
+    if (!txId || !SAFE_TX_ID_RE.test(txId)) {
+      throw new OAuth21Error('invalid_request', 'Invalid authorization transaction identifier.', 400);
+    }
+    const txHash = await sha256Hex(txId);
+    const tx = await this.storage.getAuthTransaction(txHash);
+    const now = this.nowFn();
+    if (!tx || tx.consumedAt !== null || tx.expiresAt <= now) {
+      throw new OAuth21Error('invalid_request', 'Authorization transaction is invalid, expired, or already used.', 400);
+    }
+    const client = await this.storage.getClient(tx.clientId);
+    if (!client) {
+      throw new OAuth21Error('invalid_client', 'Unknown or revoked OAuth client.', 401);
+    }
+    return {
+      clientName: client.clientName,
+      clientOrigin: client.clientUri ?? new URL(tx.redirectUri).origin,
+      scopes: [...tx.scopes],
+      hasMutatingScopes: tx.scopes.some((s) => MUTATING_SCOPES.has(s)),
+      expiresAt: tx.expiresAt,
+    };
+  }
+
+  async resumeLoginHandoffTransaction(input: { txId: string; userId: string }) {
+    if (!input.txId || !SAFE_TX_ID_RE.test(input.txId)) {
+      throw new OAuth21Error('invalid_request', 'Invalid authorization transaction identifier.', 400);
+    }
+    const txHash = await sha256Hex(input.txId);
+    const tx = await this.storage.getAuthTransaction(txHash);
+    const now = this.nowFn();
+    if (!tx || tx.consumedAt !== null || tx.expiresAt <= now) {
+      throw new OAuth21Error('invalid_request', 'Authorization transaction is invalid, expired, or already used.', 400);
+    }
+    if (tx.userId !== null && tx.userId !== input.userId) {
+      throw new OAuth21Error('access_denied', 'Authorization transaction belongs to a different user session.', 403);
+    }
+    const bound = await this.storage.bindAuthTransactionUser(txHash, input.userId, now);
+    if (!bound) {
+      throw new OAuth21Error('invalid_request', 'Authorization transaction could not be bound to this session.', 400);
+    }
+    const client = await this.storage.getClient(tx.clientId);
+    if (!client || !client.redirectUris.includes(tx.redirectUri)) {
+      throw new OAuth21Error('invalid_client', 'Client registration is no longer valid.', 401);
+    }
+    const csrfToken = await this.issueConsentCsrfToken(input.userId);
+    return {
+      oauthTx: input.txId,
+      clientId: client.clientId,
+      clientName: client.clientName,
+      clientOrigin: client.clientUri ?? new URL(tx.redirectUri).origin,
+      redirectUri: tx.redirectUri,
+      codeChallenge: tx.codeChallenge,
+      codeChallengeMethod: tx.codeChallengeMethod,
+      scopes: [...tx.scopes],
+      state: tx.state,
+      nonce: tx.nonce ?? undefined,
+      hasMutatingScopes: tx.scopes.some((s) => MUTATING_SCOPES.has(s)),
+      resourceAudience: tx.resourceAudience,
+      expiresInSeconds: Math.floor(ACCESS_TOKEN_TTL_MS / 1000),
+      consentVersion: OAUTH_CONSENT_VERSION,
+      csrfToken,
+    };
+  }
+
+  async prepareConsentScreen(input: {
+    clientId: string;
+    redirectUri: string;
+    responseType: string;
+    codeChallenge: string;
+    codeChallengeMethod: string;
+    scope: string;
+    state: string;
+    resource?: string;
+    nonce?: string;
+    userId: string;
+  }) {
+    const { client, validatedRedirect, scopes, audience } = await this.validateAuthorizationParams(input);
     const csrfToken = await this.issueConsentCsrfToken(input.userId);
     return {
       clientId: client.clientId,
@@ -242,6 +404,7 @@ export class NovelOAuth21Server {
     userId: string;
     userConfirmed: boolean;
     csrfToken: string;
+    oauthTx?: string;
     clientId: string;
     redirectUri: string;
     codeChallenge: string;
@@ -256,19 +419,78 @@ export class NovelOAuth21Server {
     if (!csrfValid) {
       throw new OAuth21Error('invalid_csrf', 'Invalid or expired CSRF token on consent submission.', 403);
     }
-    if (input.codeChallengeMethod !== 'S256' || !input.codeChallenge || input.codeChallenge.length < 43) {
+
+    let effClientId = input.clientId;
+    let effRedirectUri = input.redirectUri;
+    let effCodeChallenge = input.codeChallenge;
+    let effCodeChallengeMethod = input.codeChallengeMethod;
+    let effScope = input.scope;
+    let effState = input.state;
+    let effResource = input.resource;
+    let effNonce = input.nonce;
+
+    if (input.oauthTx) {
+      if (!SAFE_TX_ID_RE.test(input.oauthTx)) {
+        throw new OAuth21Error('invalid_request', 'Invalid authorization transaction identifier.', 400);
+      }
+      const txHash = await sha256Hex(input.oauthTx);
+      const tx = await this.storage.getAuthTransaction(txHash);
+      if (!tx || tx.consumedAt !== null || tx.expiresAt <= now) {
+        throw new OAuth21Error('invalid_request', 'Authorization transaction is invalid, expired, or already used.', 400);
+      }
+      if (tx.userId === null) {
+        throw new OAuth21Error(
+          'invalid_request',
+          'Authorization transaction must be reviewed on the consent screen before submission.',
+          400
+        );
+      }
+      if (tx.userId !== input.userId) {
+        throw new OAuth21Error('access_denied', 'Authorization transaction belongs to a different user session.', 403);
+      }
+      // Reject any client-side parameter tampering (widened OR narrowed scopes) during login handoff.
+      const submittedScopes = Array.from(new Set(input.scope ? input.scope.split(/\s+/).filter(Boolean) : []));
+      const scopeTampered =
+        submittedScopes.length > 0 &&
+        (submittedScopes.length !== tx.scopes.length || submittedScopes.some((s) => !tx.scopes.includes(s)));
+      if (
+        (input.clientId && input.clientId !== tx.clientId) ||
+        (input.redirectUri && validateRedirectUri(input.redirectUri) !== tx.redirectUri) ||
+        (input.codeChallenge && input.codeChallenge !== tx.codeChallenge) ||
+        (input.codeChallengeMethod && input.codeChallengeMethod !== tx.codeChallengeMethod) ||
+        (input.state && input.state !== tx.state) ||
+        (input.resource && input.resource.replace(/\/+$/, '') !== tx.resourceAudience) ||
+        scopeTampered
+      ) {
+        throw new OAuth21Error('invalid_request', 'Authorization parameters do not match the server-stored transaction.', 400);
+      }
+      const consumed = await this.storage.consumeAuthTransaction(txHash, input.userId, now);
+      if (!consumed) {
+        throw new OAuth21Error('invalid_request', 'Authorization transaction has already been consumed.', 400);
+      }
+      effClientId = tx.clientId;
+      effRedirectUri = tx.redirectUri;
+      effCodeChallenge = tx.codeChallenge;
+      effCodeChallengeMethod = tx.codeChallengeMethod;
+      effScope = tx.scopes.join(' ');
+      effState = tx.state;
+      effResource = tx.resourceAudience;
+      effNonce = tx.nonce ?? undefined;
+    }
+
+    if (effCodeChallengeMethod !== 'S256' || !effCodeChallenge || effCodeChallenge.length < 43) {
       throw new OAuth21Error('invalid_request', 'PKCE S256 is mandatory.');
     }
-    const client = await this.storage.getClient(input.clientId);
+    const client = await this.storage.getClient(effClientId);
     if (!client) {
       throw new OAuth21Error('invalid_client', 'Unknown or revoked OAuth client.', 401);
     }
-    const validatedRedirect = validateRedirectUri(input.redirectUri);
+    const validatedRedirect = validateRedirectUri(effRedirectUri);
     if (!client.redirectUris.includes(validatedRedirect)) {
       throw new OAuth21Error('invalid_redirect_uri', 'redirect_uri does not exactly match registered client URI.');
     }
-    const scopes = parseAndValidateScopes(input.scope, client.scopes);
-    const audience = (input.resource ?? this.mcpResourceAudience).replace(/\/+$/, '');
+    const scopes = parseAndValidateScopes(effScope, client.scopes);
+    const audience = (effResource ?? this.mcpResourceAudience).replace(/\/+$/, '');
     if (audience !== this.mcpResourceAudience) {
       throw new OAuth21Error('invalid_target', 'Resource audience mismatch.');
     }
@@ -298,11 +520,11 @@ export class NovelOAuth21Server {
       clientId: client.clientId,
       userId: input.userId,
       redirectUri: validatedRedirect,
-      codeChallenge: input.codeChallenge,
+      codeChallenge: effCodeChallenge,
       codeChallengeMethod: 'S256',
       scopes,
       resourceAudience: audience,
-      nonce: input.nonce ?? null,
+      nonce: effNonce ?? null,
       familyId,
       createdAt: now,
       expiresAt,
@@ -311,8 +533,8 @@ export class NovelOAuth21Server {
 
     const url = new URL(validatedRedirect);
     url.searchParams.set('code', rawCode);
-    url.searchParams.set('state', input.state);
-    return { redirectUrl: url.toString(), code: rawCode, state: input.state, expiresAt };
+    url.searchParams.set('state', effState);
+    return { redirectUrl: url.toString(), code: rawCode, state: effState, expiresAt };
   }
 
   async exchangeToken(input: {

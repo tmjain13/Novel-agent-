@@ -11,8 +11,11 @@
   //        openssl rand -base64 32   # exact 32-byte base64 key
   //        npx wrangler secret put TOKEN_ENCRYPTION_KEY --config wrangler.staging.jsonc
   //        npx wrangler secret put GOOGLE_OAUTH_CLIENT_ID --config wrangler.staging.jsonc
-  //   4. Replace the placeholder D1 ID below with the REAL ID returned by Cloudflare.
-  //   5. Deploy ONLY staging:
+  //   4. Set ISSUER_ORIGIN (exact HTTPS staging origin — REQUIRED when invoked via Pages Service Binding
+  //      so metadata/audience/CSRF checks never fall back to https://novel-agent-internal) and verify
+  //      ALLOWED_ORIGINS matches the exact staging Pages origin.
+  //   5. Replace the placeholder D1 ID below with the REAL ID returned by Cloudflare.
+  //   6. Deploy ONLY staging:
   //        npx wrangler deploy --config wrangler.staging.jsonc
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "novel-agent-mcp-staging",

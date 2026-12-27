@@ -1,6 +1,10 @@
 import { verifyGoogleOidcIdToken } from './identity/googleOidc.ts';
 import { IdentityError, IdentityStore, InMemoryIdentityStore } from './identity/identityStore.ts';
-import { RemoteMcpPlatformServer } from './mcp/remoteMcpPlatform.ts';
+import {
+  BoundedMemoryRateLimiter,
+  RemoteMcpPlatformServer,
+  sanitizeRequestId,
+} from './mcp/remoteMcpPlatform.ts';
 import { NovelOAuth21Server, validateRedirectUri } from './oauth/oauthServer.ts';
 import { InMemoryOAuthStorage, OAuthStorage, randomOpaqueToken, sha256Hex } from './oauth/oauthStorage.ts';
 import { OAuth21Error } from './oauth/oauthTypes.ts';
@@ -54,17 +58,49 @@ function getCorsOrigin(request: Request, env: PlatformWorkerEnv): string | null 
   return allowList.includes(norm) ? norm : null;
 }
 
-function isDisallowedCrossOriginPost(request: Request, requestOrigin: string, corsOrigin: string | null): boolean {
+function isDisallowedCrossOriginPost(
+  request: Request,
+  requestOrigin: string,
+  corsOrigin: string | null,
+  issuerOrigin?: string
+): boolean {
   const origin = request.headers.get('Origin');
-  if (!origin) return false;
-  const norm = origin.trim().replace(/\/+$/, '');
-  if (norm === requestOrigin.replace(/\/+$/, '')) return false;
-  return corsOrigin === null;
+  if (origin) {
+    const norm = origin.trim().replace(/\/+$/, '');
+    if (norm === requestOrigin.replace(/\/+$/, '')) return false;
+    if (issuerOrigin && norm === issuerOrigin.replace(/\/+$/, '')) return false;
+    return corsOrigin === null;
+  }
+  const secFetchSite = (request.headers.get('Sec-Fetch-Site') ?? '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return true;
+  }
+  return false;
 }
 
-function getClientRateKey(request: Request): string {
-  const ip = request.headers.get('CF-Connecting-IP') ?? request.headers.get('X-Forwarded-For')?.split(',')[0] ?? 'local';
-  return ip.trim().slice(0, 64) || 'local';
+function rateLimitResponse(
+  retryAfterSeconds: number,
+  description: string,
+  corsOrigin: string | null
+): Response {
+  const safeRetry = Math.max(1, Math.min(3600, Math.ceil(retryAfterSeconds)));
+  return jsonResponse(
+    429,
+    { error: 'rate_limit_exceeded', error_description: description },
+    corsOrigin,
+    { 'Retry-After': String(safeRetry) }
+  );
+}
+
+async function getClientRateKey(request: Request): Promise<string> {
+  const ip =
+    request.headers.get('CF-Connecting-IP') ??
+    request.headers.get('X-Forwarded-For')?.split(',')[0] ??
+    'local';
+  const normalized = ip.trim().slice(0, 64) || 'local';
+  // Hash client IP before writing rate-limit bucket keys to D1 so raw IPs are never persisted.
+  const digest = await sha256Hex(`rl:${normalized}`);
+  return digest.slice(0, 16);
 }
 
 function applyCors(headers: Record<string, string>, corsOrigin: string | null): void {
@@ -131,7 +167,21 @@ function buildSessionCookieHeader(token: string, maxAgeSeconds: number): string 
   return `${SESSION_COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
 }
 
-function renderUnauthenticatedAuthorizeHtml(): Response {
+function renderUnauthenticatedAuthorizeHtml(handoff?: {
+  txId: string;
+  clientName: string;
+  scopes: string[];
+}): Response {
+  const handoffSection = handoff
+    ? `
+  <div style="margin:1rem 0;padding:0.9rem;border:1px solid #d1d5db;border-radius:8px;background:#f9fafb;">
+    <p style="margin:0 0 0.5rem 0;"><strong>${escapeHtml(handoff.clientName)}</strong> requested access to:</p>
+    <ul style="margin:0 0 0.75rem 1.25rem;padding:0;">${handoff.scopes
+      .map((s) => `<li><code>${escapeHtml(s)}</code></li>`)
+      .join('')}</ul>
+    <a href="/?oauth_tx=${encodeURIComponent(handoff.txId)}" style="display:inline-block;padding:0.6rem 1.1rem;background:#1f2937;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;">Sign in with Google</a>
+  </div>`
+    : '';
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -142,11 +192,37 @@ function renderUnauthenticatedAuthorizeHtml(): Response {
 <body style="font-family:system-ui,sans-serif;max-width:480px;margin:2rem auto;padding:1.25rem;line-height:1.5;color:#1f2937;">
   <h1 style="font-size:1.25rem;margin-bottom:0.5rem;">Sign In Required</h1>
   <p>You must sign in with a verified Novel Agent session before authorizing an external AI client.</p>
-  <p>Request a nonce from <code>GET /v2/identity/nonce</code> and complete Google OIDC sign-in via <code>POST /v2/identity/google</code> to establish your browser session cookie, then retry authorization.</p>
+  ${handoffSection}
+  <p style="font-size:0.875rem;color:#4b5563;">Signing in does not automatically approve this client. After signing in, you will review and explicitly approve or deny the requested scopes.</p>
+  <p style="font-size:0.875rem;color:#4b5563;">API clients: obtain a nonce from <code>GET /v2/identity/nonce</code> and complete Google OIDC sign-in via <code>POST /v2/identity/google</code> to establish a browser session cookie, then retry authorization.</p>
 </body>
 </html>`;
   return new Response(html, {
     status: 401,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      ...SECURITY_HEADERS,
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    },
+  });
+}
+
+function renderOAuthErrorHtml(title: string, message: string, status: number): Response {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(title)} — Novel Agent</title>
+</head>
+<body style="font-family:system-ui,sans-serif;max-width:480px;margin:2rem auto;padding:1.25rem;line-height:1.5;color:#1f2937;">
+  <h1 style="font-size:1.25rem;margin-bottom:0.5rem;">${escapeHtml(title)}</h1>
+  <p>${escapeHtml(message)}</p>
+  <p><a href="/" style="color:#1f2937;text-decoration:underline;">Return to Novel Agent</a></p>
+</body>
+</html>`;
+  return new Response(html, {
+    status,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       ...SECURITY_HEADERS,
@@ -167,6 +243,7 @@ function renderConsentHtml(params: {
   state: string;
   resourceAudience: string;
   nonce?: string;
+  oauthTx?: string;
   hasMutatingScopes: boolean;
   expiresInSeconds: number;
   csrfToken: string;
@@ -179,6 +256,9 @@ function renderConsentHtml(params: {
     : `<p style="color:#2b593f;">Read-only access requested.</p>`;
   const nonceInput = params.nonce
     ? `<input type="hidden" name="nonce" value="${escapeHtml(params.nonce)}" />`
+    : '';
+  const txInput = params.oauthTx
+    ? `<input type="hidden" name="oauth_tx" value="${escapeHtml(params.oauthTx)}" />`
     : '';
 
   const html = `<!doctype html>
@@ -206,6 +286,7 @@ function renderConsentHtml(params: {
     <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
     <input type="hidden" name="resource" value="${escapeHtml(params.resourceAudience)}" />
     ${nonceInput}
+    ${txInput}
     <button type="submit" name="decision" value="approve" style="padding:0.6rem 1.2rem;background:#1f2937;color:#fff;border:0;border-radius:6px;cursor:pointer;">Approve</button>
     <button type="submit" name="decision" value="deny" style="padding:0.6rem 1.2rem;background:#e5e7eb;color:#111827;border:0;border-radius:6px;cursor:pointer;">Deny</button>
   </form>
@@ -349,11 +430,106 @@ export function createPlatformWorkerHandler(defaults?: {
 }) {
   const sharedIdentity = defaults?.identityStore ?? new InMemoryIdentityStore();
   const sharedOAuth = defaults?.oauthStorage ?? new InMemoryOAuthStorage();
+  const sharedUnauthMcpLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 30,
+    maxGlobal: 300,
+  });
+  const sharedPreAuthMcpLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 60,
+    maxGlobal: 600,
+  });
+  const sharedSessionReadAuthLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 120,
+    maxGlobal: 1200,
+  });
+  const sharedSessionReadUnauthLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 40,
+    maxGlobal: 400,
+  });
+  const sharedSessionRotateLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 15,
+    maxGlobal: 150,
+  });
+  const sharedLogoutLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 30,
+    maxGlobal: 300,
+  });
+  const sharedAuthorizeGetUnauthLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 30,
+    maxGlobal: 300,
+  });
+  const sharedAuthorizeGetAuthLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 60,
+    maxGlobal: 600,
+  });
+  const sharedAuthorizePostLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 30,
+    maxGlobal: 300,
+  });
+  const sharedTokenLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 60,
+    maxGlobal: 600,
+  });
+  const sharedRevokeLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 30,
+    maxGlobal: 300,
+  });
+  const sharedNoncePreLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 60,
+    maxGlobal: 600,
+  });
+  const sharedLoginPreLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 40,
+    maxGlobal: 400,
+  });
+  const sharedDcrPreLimiter = new BoundedMemoryRateLimiter({
+    maxKeys: 512,
+    windowMs: 60_000,
+    maxPerBucket: 20,
+    maxGlobal: 200,
+  });
 
   return async function handleRequest(request: Request, env: PlatformWorkerEnv = {}): Promise<Response> {
     const url = new URL(request.url);
     const corsOrigin = getCorsOrigin(request, env);
-    const issuer = (env.ISSUER_ORIGIN ?? url.origin).replace(/\/+$/, '');
+    const configuredIssuer = env.ISSUER_ORIGIN?.trim();
+    if (url.hostname === 'novel-agent-internal' && !configuredIssuer) {
+      return jsonResponse(
+        503,
+        {
+          error: 'issuer_origin_required',
+          message: 'ISSUER_ORIGIN must be explicitly configured when accessed through a Cloudflare Service Binding.',
+        },
+        corsOrigin
+      );
+    }
+    const issuer = (configuredIssuer || url.origin).replace(/\/+$/, '');
     const identityStore = env.IDENTITY_STORE ?? sharedIdentity;
     const oauthStorage = env.OAUTH_STORAGE ?? sharedOAuth;
     const now = Date.now();
@@ -368,6 +544,7 @@ export function createPlatformWorkerHandler(defaults?: {
       storage: oauthStorage,
       identityStore,
       enableRemoteWrites: env.ENABLE_REMOTE_WRITES === 'true',
+      unauthLimiter: sharedUnauthMcpLimiter,
     });
 
     if (request.method === 'OPTIONS') {
@@ -378,22 +555,34 @@ export function createPlatformWorkerHandler(defaults?: {
     }
 
     try {
-      // Discovery metadata (RFC 9728 / RFC 8414)
-      if (url.pathname === '/.well-known/oauth-protected-resource') {
+      // Discovery metadata (RFC 9728 root + path-inserted / RFC 8414)
+      if (
+        url.pathname === '/.well-known/oauth-protected-resource' ||
+        url.pathname === '/.well-known/oauth-protected-resource/v2/mcp'
+      ) {
         if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS', corsOrigin);
-        return jsonResponse(200, oauth.getProtectedResourceMetadata(), corsOrigin);
+        return jsonResponse(200, oauth.getProtectedResourceMetadata(), corsOrigin, {
+          'Cache-Control': 'public, max-age=300',
+        });
       }
       if (url.pathname === '/.well-known/oauth-authorization-server') {
         if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS', corsOrigin);
-        return jsonResponse(200, oauth.getAuthorizationServerMetadata(), corsOrigin);
+        return jsonResponse(200, oauth.getAuthorizationServerMetadata(), corsOrigin, {
+          'Cache-Control': 'public, max-age=300',
+        });
       }
 
       // Browser Identity & Durable Session Lifecycle
       if (url.pathname === '/v2/identity/nonce') {
         if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS', corsOrigin);
-        const ok = await oauthStorage.checkRateLimit(`nonce:${getClientRateKey(request)}`, 30, 60_000, now);
+        const rlBucket = await getClientRateKey(request);
+        const preRl = sharedNoncePreLimiter.check(`nonce_pre:${rlBucket}`, now);
+        if (!preRl.allowed) {
+          return rateLimitResponse(preRl.retryAfterSeconds ?? 60, 'Too many nonce requests.', corsOrigin);
+        }
+        const ok = await oauthStorage.checkRateLimit(`nonce:${rlBucket}`, 30, 60_000, now);
         if (!ok) {
-          return jsonResponse(429, { error: 'rate_limit_exceeded', error_description: 'Too many nonce requests.' }, corsOrigin);
+          return rateLimitResponse(60, 'Too many nonce requests.', corsOrigin);
         }
         const nonce = randomOpaqueToken('nonce_', 18);
         await oauthStorage.saveOidcNonce(nonce, now + OIDC_NONCE_TTL_MS);
@@ -402,16 +591,21 @@ export function createPlatformWorkerHandler(defaults?: {
 
       if (url.pathname === '/v2/identity/google') {
         if (request.method !== 'POST') return methodNotAllowed('POST, OPTIONS', corsOrigin);
-        if (isDisallowedCrossOriginPost(request, url.origin, corsOrigin)) {
+        if (isDisallowedCrossOriginPost(request, url.origin, corsOrigin, issuer)) {
           return jsonResponse(
             403,
             { error: 'origin_not_allowed', error_description: 'Cross-origin sign-in request rejected.' },
             null
           );
         }
-        const rlOk = await oauthStorage.checkRateLimit(`login:${getClientRateKey(request)}`, 20, 60_000, now);
+        const rlBucket = await getClientRateKey(request);
+        const preRl = sharedLoginPreLimiter.check(`login_pre:${rlBucket}`, now);
+        if (!preRl.allowed) {
+          return rateLimitResponse(preRl.retryAfterSeconds ?? 60, 'Too many sign-in attempts.', corsOrigin);
+        }
+        const rlOk = await oauthStorage.checkRateLimit(`login:${rlBucket}`, 20, 60_000, now);
         if (!rlOk) {
-          return jsonResponse(429, { error: 'rate_limit_exceeded', error_description: 'Too many sign-in attempts.' }, corsOrigin);
+          return rateLimitResponse(60, 'Too many sign-in attempts.', corsOrigin);
         }
         if (!env.GOOGLE_OAUTH_CLIENT_ID) {
           return jsonResponse(
@@ -499,6 +693,14 @@ export function createPlatformWorkerHandler(defaults?: {
 
       if (url.pathname === '/v2/identity/session') {
         if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS', corsOrigin);
+        const rlBucket = await getClientRateKey(request);
+        const hasCookie = Boolean(parseCookieValue(request, SESSION_COOKIE_NAME));
+        const sessionRl = hasCookie
+          ? sharedSessionReadAuthLimiter.check(`sess_auth:${rlBucket}`, now)
+          : sharedSessionReadUnauthLimiter.check(`sess_unauth:${rlBucket}`, now);
+        if (!sessionRl.allowed) {
+          return rateLimitResponse(sessionRl.retryAfterSeconds ?? 60, 'Too many session status requests.', corsOrigin);
+        }
         const session = await resolveBrowserSessionFromCookie(request, oauthStorage, now);
         if (!session) {
           return jsonResponse(401, { authenticated: false, error: 'authentication_required' }, corsOrigin);
@@ -522,12 +724,16 @@ export function createPlatformWorkerHandler(defaults?: {
 
       if (url.pathname === '/v2/identity/session/rotate') {
         if (request.method !== 'POST') return methodNotAllowed('POST, OPTIONS', corsOrigin);
-        if (isDisallowedCrossOriginPost(request, url.origin, corsOrigin)) {
+        if (isDisallowedCrossOriginPost(request, url.origin, corsOrigin, issuer)) {
           return jsonResponse(
             403,
             { error: 'origin_not_allowed', error_description: 'Cross-origin session rotation rejected.' },
             null
           );
+        }
+        const rotRl = sharedSessionRotateLimiter.check(`rot:${await getClientRateKey(request)}`, now);
+        if (!rotRl.allowed) {
+          return rateLimitResponse(rotRl.retryAfterSeconds ?? 60, 'Too many session rotation requests.', corsOrigin);
         }
         const current = await resolveBrowserSessionFromCookie(request, oauthStorage, now);
         if (!current) {
@@ -557,12 +763,16 @@ export function createPlatformWorkerHandler(defaults?: {
 
       if (url.pathname === '/v2/identity/logout') {
         if (request.method !== 'POST') return methodNotAllowed('POST, OPTIONS', corsOrigin);
-        if (isDisallowedCrossOriginPost(request, url.origin, corsOrigin)) {
+        if (isDisallowedCrossOriginPost(request, url.origin, corsOrigin, issuer)) {
           return jsonResponse(
             403,
             { error: 'origin_not_allowed', error_description: 'Cross-origin logout request rejected.' },
             null
           );
+        }
+        const logoutRl = sharedLogoutLimiter.check(`logout:${await getClientRateKey(request)}`, now);
+        if (!logoutRl.allowed) {
+          return rateLimitResponse(logoutRl.retryAfterSeconds ?? 60, 'Too many logout requests.', corsOrigin);
         }
         const rawCookie = parseCookieValue(request, SESSION_COOKIE_NAME);
         if (rawCookie) {
@@ -580,13 +790,14 @@ export function createPlatformWorkerHandler(defaults?: {
       // Dynamic Client Registration (RFC 7591) — rate-limited & bounded
       if (url.pathname === '/v2/oauth/register') {
         if (request.method !== 'POST') return methodNotAllowed('POST, OPTIONS', corsOrigin);
-        const rlOk = await oauthStorage.checkRateLimit(`dcr:${getClientRateKey(request)}`, 10, 60_000, now);
+        const rlBucket = await getClientRateKey(request);
+        const preRl = sharedDcrPreLimiter.check(`dcr_pre:${rlBucket}`, now);
+        if (!preRl.allowed) {
+          return rateLimitResponse(preRl.retryAfterSeconds ?? 60, 'Client registration rate limit exceeded.', corsOrigin);
+        }
+        const rlOk = await oauthStorage.checkRateLimit(`dcr:${rlBucket}`, 10, 60_000, now);
         if (!rlOk) {
-          return jsonResponse(
-            429,
-            { error: 'rate_limit_exceeded', error_description: 'Client registration rate limit exceeded.' },
-            corsOrigin
-          );
+          return rateLimitResponse(60, 'Client registration rate limit exceeded.', corsOrigin);
         }
         const body = await parseJsonBody(request, MAX_OAUTH_BODY_BYTES);
         const client = await oauth.registerClient(body);
@@ -605,30 +816,157 @@ export function createPlatformWorkerHandler(defaults?: {
         );
       }
 
-      // OAuth Authorization Consent (GET / POST)
+      // OAuth Authorization Consent & Interactive Login Handoff (GET / POST)
       if (url.pathname === '/v2/oauth/authorize') {
         if (request.method !== 'GET' && request.method !== 'POST') {
           return methodNotAllowed('GET, POST, OPTIONS', corsOrigin);
         }
 
+        const rlKey = await getClientRateKey(request);
+
         if (request.method === 'GET') {
+          const accept = (request.headers.get('Accept') ?? '').toLowerCase();
+          const wantsJson =
+            url.searchParams.get('format') === 'json' ||
+            (accept.includes('application/json') && !accept.includes('text/html'));
+          const txParam = (url.searchParams.get('tx') ?? '').trim();
           const userId = await resolveAuthenticatedUserId(request, env, oauthStorage);
+
           if (!userId) {
-            const accept = (request.headers.get('Accept') ?? '').toLowerCase();
-            const wantsJson =
-              url.searchParams.get('format') === 'json' ||
-              (accept.includes('application/json') && !accept.includes('text/html'));
+            const unauthRl = sharedAuthorizeGetUnauthLimiter.check(`authz_get_u:${rlKey}`, now);
+            if (!unauthRl.allowed) {
+              return rateLimitResponse(
+                unauthRl.retryAfterSeconds ?? 60,
+                'Too many authorization requests.',
+                corsOrigin
+              );
+            }
+
+            // Resuming an existing handoff transaction while still unauthenticated
+            if (txParam) {
+              try {
+                const preview = await oauth.getLoginHandoffPreview(txParam);
+                if (wantsJson) {
+                  return jsonResponse(
+                    401,
+                    {
+                      error: 'authentication_required',
+                      error_description: 'Sign in with a verified browser session before authorizing an external AI client.',
+                      oauth_tx: txParam,
+                      client_name: preview.clientName,
+                      scopes: preview.scopes,
+                      login_handoff_url: `/?oauth_tx=${encodeURIComponent(txParam)}`,
+                      resume_url: `/v2/oauth/authorize?tx=${encodeURIComponent(txParam)}`,
+                      expires_in: Math.max(0, Math.floor((preview.expiresAt - now) / 1000)),
+                    },
+                    corsOrigin
+                  );
+                }
+                return renderUnauthenticatedAuthorizeHtml({
+                  txId: txParam,
+                  clientName: preview.clientName,
+                  scopes: preview.scopes,
+                });
+              } catch (err) {
+                if (wantsJson) throw err;
+                const msg = err instanceof OAuth21Error ? err.message : 'Invalid authorization transaction.';
+                return renderOAuthErrorHtml('Authorization Transaction Invalid', msg, 400);
+              }
+            }
+
+            // Validate full OAuth request BEFORE creating any login-handoff transaction
+            const clientId = url.searchParams.get('client_id') ?? '';
+            const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+            const responseType = url.searchParams.get('response_type') ?? '';
+            const codeChallenge = url.searchParams.get('code_challenge') ?? '';
+            const codeChallengeMethod = url.searchParams.get('code_challenge_method') ?? '';
+            const scope = url.searchParams.get('scope') ?? '';
+            const state = url.searchParams.get('state') ?? '';
+            const resource = url.searchParams.get('resource') ?? undefined;
+            const nonce = url.searchParams.get('nonce') ?? undefined;
+
+            const hasOAuthParams = Boolean(clientId || redirectUri || codeChallenge || responseType);
+            if (!hasOAuthParams) {
+              if (wantsJson) {
+                return jsonResponse(
+                  401,
+                  {
+                    error: 'authentication_required',
+                    error_description: 'Sign in with a verified browser session before authorizing an external AI client.',
+                  },
+                  corsOrigin
+                );
+              }
+              return renderUnauthenticatedAuthorizeHtml();
+            }
+
+            const tx = await oauth.createLoginHandoffTransaction({
+              clientId,
+              redirectUri,
+              responseType,
+              codeChallenge,
+              codeChallengeMethod,
+              scope,
+              state,
+              resource,
+              nonce,
+            });
+
             if (wantsJson) {
               return jsonResponse(
                 401,
                 {
                   error: 'authentication_required',
                   error_description: 'Sign in with a verified browser session before authorizing an external AI client.',
+                  oauth_tx: tx.txId,
+                  client_name: tx.clientName,
+                  scopes: tx.scopes,
+                  login_handoff_url: `/?oauth_tx=${encodeURIComponent(tx.txId)}`,
+                  resume_url: `/v2/oauth/authorize?tx=${encodeURIComponent(tx.txId)}`,
+                  expires_in: tx.expiresInSeconds,
                 },
                 corsOrigin
               );
             }
-            return renderUnauthenticatedAuthorizeHtml();
+            return renderUnauthenticatedAuthorizeHtml({
+              txId: tx.txId,
+              clientName: tx.clientName,
+              scopes: tx.scopes,
+            });
+          }
+
+          // Authenticated GET /v2/oauth/authorize
+          const authRl = sharedAuthorizeGetAuthLimiter.check(`authz_get_a:${rlKey}`, now);
+          if (!authRl.allowed) {
+            return rateLimitResponse(
+              authRl.retryAfterSeconds ?? 60,
+              'Too many authorization requests.',
+              corsOrigin
+            );
+          }
+
+          if (txParam) {
+            const resumed = await oauth.resumeLoginHandoffTransaction({ txId: txParam, userId });
+            if (wantsJson) {
+              return jsonResponse(200, resumed, corsOrigin);
+            }
+            return renderConsentHtml({
+              clientName: resumed.clientName,
+              clientOrigin: resumed.clientOrigin,
+              clientId: resumed.clientId,
+              redirectUri: resumed.redirectUri,
+              codeChallenge: resumed.codeChallenge,
+              codeChallengeMethod: resumed.codeChallengeMethod,
+              scope: resumed.scopes.join(' '),
+              scopes: resumed.scopes,
+              state: resumed.state,
+              resourceAudience: resumed.resourceAudience,
+              nonce: resumed.nonce,
+              oauthTx: resumed.oauthTx,
+              hasMutatingScopes: resumed.hasMutatingScopes,
+              expiresInSeconds: resumed.expiresInSeconds,
+              csrfToken: resumed.csrfToken,
+            });
           }
 
           const clientId = url.searchParams.get('client_id') ?? '';
@@ -654,10 +992,6 @@ export function createPlatformWorkerHandler(defaults?: {
             userId,
           });
 
-          const accept = (request.headers.get('Accept') ?? '').toLowerCase();
-          const wantsJson =
-            url.searchParams.get('format') === 'json' ||
-            (accept.includes('application/json') && !accept.includes('text/html'));
           if (wantsJson) {
             return jsonResponse(200, consent, corsOrigin);
           }
@@ -680,6 +1014,21 @@ export function createPlatformWorkerHandler(defaults?: {
         }
 
         // POST /v2/oauth/authorize
+        if (isDisallowedCrossOriginPost(request, url.origin, corsOrigin, issuer)) {
+          return jsonResponse(
+            403,
+            { error: 'origin_not_allowed', error_description: 'Cross-origin authorization consent submission rejected.' },
+            null
+          );
+        }
+        const postRl = sharedAuthorizePostLimiter.check(`authz_post:${rlKey}`, now);
+        if (!postRl.allowed) {
+          return rateLimitResponse(
+            postRl.retryAfterSeconds ?? 60,
+            'Too many authorization submissions.',
+            corsOrigin
+          );
+        }
         const userId = await resolveAuthenticatedUserId(request, env, oauthStorage);
         if (!userId) {
           return jsonResponse(
@@ -693,6 +1042,7 @@ export function createPlatformWorkerHandler(defaults?: {
         }
         const { params, isForm } = await parseRequestParams(request, MAX_OAUTH_BODY_BYTES);
         const csrfToken = String(params.csrfToken ?? params.csrf_token ?? request.headers.get('X-CSRF-Token') ?? '');
+        const oauthTx = params.oauthTx ?? params.oauth_tx;
         const userConfirmed =
           params.userConfirmed === true ||
           params.userConfirmed === 'true' ||
@@ -711,6 +1061,7 @@ export function createPlatformWorkerHandler(defaults?: {
             userId,
             userConfirmed,
             csrfToken,
+            oauthTx: oauthTx ? String(oauthTx) : undefined,
             clientId,
             redirectUri,
             codeChallenge,
@@ -732,19 +1083,23 @@ export function createPlatformWorkerHandler(defaults?: {
           return jsonResponse(200, result, corsOrigin);
         } catch (err) {
           if (isForm && err instanceof OAuth21Error && err.errorCode === 'access_denied' && redirectUri) {
-            const client = await oauthStorage.getClient(clientId);
-            const validated = validateRedirectUri(redirectUri);
-            if (client && client.redirectUris.includes(validated)) {
-              const denyUrl = new URL(validated);
-              denyUrl.searchParams.set('error', 'access_denied');
-              if (state) denyUrl.searchParams.set('state', state);
-              return new Response(null, {
-                status: 302,
-                headers: {
-                  Location: denyUrl.toString(),
-                  ...SECURITY_HEADERS,
-                },
-              });
+            try {
+              const client = await oauthStorage.getClient(clientId);
+              const validated = validateRedirectUri(redirectUri);
+              if (client && client.redirectUris.includes(validated)) {
+                const denyUrl = new URL(validated);
+                denyUrl.searchParams.set('error', 'access_denied');
+                if (state) denyUrl.searchParams.set('state', state);
+                return new Response(null, {
+                  status: 302,
+                  headers: {
+                    Location: denyUrl.toString(),
+                    ...SECURITY_HEADERS,
+                  },
+                });
+              }
+            } catch {
+              // Fall through to structured error response
             }
           }
           throw err;
@@ -753,6 +1108,10 @@ export function createPlatformWorkerHandler(defaults?: {
 
       if (url.pathname === '/v2/oauth/token') {
         if (request.method !== 'POST') return methodNotAllowed('POST, OPTIONS', corsOrigin);
+        const tokRl = sharedTokenLimiter.check(`tok:${await getClientRateKey(request)}`, now);
+        if (!tokRl.allowed) {
+          return rateLimitResponse(tokRl.retryAfterSeconds ?? 60, 'Too many token requests.', corsOrigin);
+        }
         const { params } = await parseRequestParams(request, MAX_OAUTH_BODY_BYTES);
         const tokens = await oauth.exchangeToken({
           grant_type: String(params.grant_type ?? ''),
@@ -768,6 +1127,10 @@ export function createPlatformWorkerHandler(defaults?: {
 
       if (url.pathname === '/v2/oauth/revoke') {
         if (request.method !== 'POST') return methodNotAllowed('POST, OPTIONS', corsOrigin);
+        const revRl = sharedRevokeLimiter.check(`rev:${await getClientRateKey(request)}`, now);
+        if (!revRl.allowed) {
+          return rateLimitResponse(revRl.retryAfterSeconds ?? 60, 'Too many token revocation requests.', corsOrigin);
+        }
         const { params } = await parseRequestParams(request, MAX_OAUTH_BODY_BYTES);
         const res = await oauth.revokeToken(String(params.token ?? ''));
         return jsonResponse(200, res, corsOrigin);
@@ -783,6 +1146,7 @@ export function createPlatformWorkerHandler(defaults?: {
             corsOrigin
           );
         }
+        const requestId = sanitizeRequestId(request.headers.get('X-Request-Id') ?? undefined);
         const rawBody = await readBoundedText(request, MAX_MCP_BODY_BYTES);
         let parsedBody: Record<string, unknown>;
         try {
@@ -791,7 +1155,8 @@ export function createPlatformWorkerHandler(defaults?: {
             return jsonResponse(
               400,
               { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request object.' } },
-              corsOrigin
+              corsOrigin,
+              { 'X-Request-Id': requestId }
             );
           }
           parsedBody = decoded as Record<string, unknown>;
@@ -799,22 +1164,52 @@ export function createPlatformWorkerHandler(defaults?: {
           return jsonResponse(
             400,
             { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: malformed JSON payload.' } },
-            corsOrigin
+            corsOrigin,
+            { 'X-Request-Id': requestId }
           );
         }
 
         const authHeader = request.headers.get('Authorization') ?? '';
         const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+        const clientBucketKey = await getClientRateKey(request);
+
+        // Fast-reject missing/invalid auth traffic before touching D1 using bounded per-isolate limiter.
+        if (!token) {
+          const preRl = sharedPreAuthMcpLimiter.check(clientBucketKey, now);
+          const extraHeaders: Record<string, string> = {
+            'X-Request-Id': requestId,
+            ...(preRl.allowed
+              ? { 'WWW-Authenticate': `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource/v2/mcp"` }
+              : { 'Retry-After': String(Math.max(1, preRl.retryAfterSeconds ?? 60)) }),
+          };
+          if (!preRl.allowed) {
+            return jsonResponse(
+              429,
+              { jsonrpc: '2.0', id: null, error: { code: -32005, message: 'Too many unauthenticated requests. Retry shortly.', data: { requestId } } },
+              corsOrigin,
+              extraHeaders
+            );
+          }
+          return jsonResponse(
+            401,
+            { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Missing Bearer access token.', data: { code: 'invalid_token', requestId } } },
+            corsOrigin,
+            extraHeaders
+          );
+        }
+
         const res = await mcp.handleJsonRpc({
           bearerToken: token,
           request: parsedBody as never,
-          requestId: request.headers.get('X-Request-Id') ?? undefined,
+          requestId,
+          clientBucketKey,
         });
         const extraHeaders: Record<string, string> = {
           'X-Request-Id': res.requestId,
           ...(res.httpStatus === 401
-            ? { 'WWW-Authenticate': `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"` }
+            ? { 'WWW-Authenticate': `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource/v2/mcp"` }
             : {}),
+          ...(res.httpStatus === 429 ? { 'Retry-After': '60' } : {}),
         };
         if (res.httpStatus === 202 || res.body === null) {
           const headers: Record<string, string> = { ...SECURITY_HEADERS, ...extraHeaders };

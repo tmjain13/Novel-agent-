@@ -33,7 +33,7 @@ describe('Phase 5.2 — Cloudflare OAuth 2.1 Authorization Server', () => {
     expect(asm.code_challenge_methods_supported).toEqual(['S256']);
     expect(asm.grant_types_supported).toEqual(['authorization_code', 'refresh_token']);
     expect(asm.registration_endpoint).toBe('https://mcp.example.com/v2/oauth/register');
-    expect(asm.client_id_metadata_document_supported).toBe(true);
+    expect(asm.client_id_metadata_document_supported).toBe(false);
   });
 
   it('enforces strict redirect URI and grant validation during Dynamic Client Registration', async () => {

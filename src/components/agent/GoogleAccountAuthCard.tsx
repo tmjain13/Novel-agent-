@@ -42,6 +42,15 @@ export const GoogleAccountAuthCard: React.FC<GoogleAccountAuthCardProps> = ({
   const gisButtonRef = useRef<HTMLDivElement | null>(null);
   const activeNonceRef = useRef<string | null>(null);
   const t = AUTH_MESSAGES[locale];
+  const pendingOAuthTx = (() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      const tx = new URLSearchParams(window.location.search).get('oauth_tx') ?? '';
+      return /^nvtx_[A-Za-z0-9\-_]{16,128}$/.test(tx) ? tx : null;
+    } catch {
+      return null;
+    }
+  })();
 
   const handleSetLocale = (next: AuthLocale) => {
     setLocale(next);
@@ -199,6 +208,32 @@ export const GoogleAccountAuthCard: React.FC<GoogleAccountAuthCardProps> = ({
         >
           <WifiOff className="w-4 h-4 shrink-0 mt-0.5" />
           <span>{t.offlineNotice}</span>
+        </div>
+      )}
+
+      {/* Pending Same-Origin OAuth Authorization Handoff */}
+      {pendingOAuthTx && (
+        <div
+          role="status"
+          className="p-3 rounded-lg border border-sky-300 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 text-xs text-sky-950 dark:text-sky-200 space-y-2"
+        >
+          <p className="leading-relaxed">
+            {locale === 'hi'
+              ? auth.flowState === 'authenticated'
+                ? 'आप साइन-इन हैं। बाहरी AI क्लाइंट को समीक्षा करके अनुमति देने या अस्वीकार करने के लिए आगे बढ़ें। साइन-इन से अपने-आप अनुमति नहीं मिलती।'
+                : 'एक बाहरी AI क्लाइंट अनुमति की प्रतीक्षा कर रहा है। पहले Google से साइन-इन करें — इसके बाद आप अनुरोधित अनुमतियों की समीक्षा करके निर्णय लेंगे।'
+              : auth.flowState === 'authenticated'
+              ? 'You are signed in. Continue to review and explicitly approve or deny the external AI client request. Signing in never auto-approves access.'
+              : 'An external AI client is waiting for authorization. Sign in with Google first, then review and explicitly approve or deny the requested scopes.'}
+          </p>
+          {auth.flowState === 'authenticated' && (
+            <a
+              href={`/v2/oauth/authorize?tx=${encodeURIComponent(pendingOAuthTx)}`}
+              className="inline-flex items-center min-h-[44px] px-3.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-xs font-semibold hover:opacity-90"
+            >
+              {locale === 'hi' ? 'अनुमति समीक्षा पर आगे बढ़ें' : 'Continue to Authorization'}
+            </a>
+          )}
         </div>
       )}
 

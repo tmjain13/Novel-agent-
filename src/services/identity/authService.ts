@@ -118,24 +118,89 @@ export function getConfiguredAuthApiOrigin(override?: string): string | null {
   return normalizeAuthApiOrigin(raw);
 }
 
+export interface CrossSiteCheckOptions {
+  /**
+   * Optional explicitly verified registrable custom domains (e.g., ["example.com"]) where
+   * subdomains are known to be same-site. Never pass public suffixes (e.g., "workers.dev",
+   * "pages.dev", "co.uk").
+   */
+  knownSameSiteDomains?: readonly string[];
+}
+
+function isIpv4OrIpv6Literal(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, '');
+  if (h.includes(':')) return true;
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(h);
+}
+
+function matchesDeclaredSameSiteDomain(hostname: string, domain: string): boolean {
+  const cleanHost = hostname.toLowerCase().replace(/\.$/, '');
+  const cleanDomain = domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!cleanDomain || cleanDomain.includes('*') || !cleanDomain.includes('.')) {
+    return false;
+  }
+  const labels = cleanDomain.split('.');
+  if (labels.length < 2 || labels.some((l) => !l)) {
+    return false;
+  }
+  return cleanHost === cleanDomain || cleanHost.endsWith(`.${cleanDomain}`);
+}
+
 /**
- * Returns true if frontend and auth backend appear to be on different registrable sites.
- * Used strictly to display honest SameSite=Lax cookie compatibility guidance.
+ * Conservatively determines whether frontend and auth backend origins should be treated as
+ * cross-site for `SameSite=Lax` cookie warnings.
+ *
+ * Security & accuracy invariants:
+ * - Never relies on a homemade Public Suffix List or `.slice(-2)` heuristic.
+ * - Enforces schemeful comparison (`http:` vs `https:` is always cross-site).
+ * - Fails conservatively (`true` = cross-site warning shown) on invalid, unsupported, or
+ *   uncertain origin pairs such as `a.workers.dev` vs `b.workers.dev`, `a.pages.dev` vs
+ *   `b.pages.dev`, or `a.co.uk` vs `b.co.uk`.
+ * - Only treats differing non-loopback hostnames as same-site when explicitly declared via
+ *   `options.knownSameSiteDomains`.
  */
-export function isCrossSiteOriginPair(frontendOrigin?: string | null, backendOrigin?: string | null): boolean {
-  if (!frontendOrigin || !backendOrigin) return false;
+export function isCrossSiteOriginPair(
+  frontendOrigin?: string | null,
+  backendOrigin?: string | null,
+  options?: CrossSiteCheckOptions
+): boolean {
+  if (!frontendOrigin || !backendOrigin) return true;
   try {
     const f = new URL(frontendOrigin);
     const b = new URL(backendOrigin);
-    if (f.origin === b.origin) return false;
-    if (isLoopbackHost(f.hostname) && isLoopbackHost(b.hostname)) return false;
-    const fParts = f.hostname.split('.').filter(Boolean);
-    const bParts = b.hostname.split('.').filter(Boolean);
-    const fSite = fParts.slice(-2).join('.');
-    const bSite = bParts.slice(-2).join('.');
-    return fSite !== bSite;
+    if ((f.protocol !== 'https:' && f.protocol !== 'http:') || (b.protocol !== 'https:' && b.protocol !== 'http:')) {
+      return true;
+    }
+    if (!f.hostname || !b.hostname) {
+      return true;
+    }
+    if (f.origin === b.origin) {
+      return false;
+    }
+    // Schemeful same-site: HTTP and HTTPS are always cross-site.
+    if (f.protocol !== b.protocol) {
+      return true;
+    }
+    // Local development convenience only (same scheme). Production/staging never use loopback.
+    if (isLoopbackHost(f.hostname) && isLoopbackHost(b.hostname)) {
+      return false;
+    }
+    // Distinct IP literals are never same-site.
+    if (isIpv4OrIpv6Literal(f.hostname) || isIpv4OrIpv6Literal(b.hostname)) {
+      return true;
+    }
+    const declaredDomains = options?.knownSameSiteDomains;
+    if (declaredDomains && declaredDomains.length > 0) {
+      for (const domain of declaredDomains) {
+        if (matchesDeclaredSameSiteDomain(f.hostname, domain) && matchesDeclaredSameSiteDomain(b.hostname, domain)) {
+          return false;
+        }
+      }
+    }
+    // Without an authoritative PSL or explicit same-site custom domain, classify conservatively as cross-site.
+    return true;
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -367,7 +432,7 @@ export class AuthService {
       apiOriginConfigured: Boolean(apiOrigin),
       invalidApiOrigin,
       ready: googleClientConfigured && Boolean(apiOrigin),
-      crossSiteWarning: isCrossSiteOriginPair(frontendOrigin, apiOrigin),
+      crossSiteWarning: apiOrigin ? isCrossSiteOriginPair(frontendOrigin, apiOrigin) : false,
     };
   }
 

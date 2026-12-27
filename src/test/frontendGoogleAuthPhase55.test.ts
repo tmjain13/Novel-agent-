@@ -164,7 +164,12 @@ describe('Phase 5.5 — Frontend Google Auth, Session Lifecycle, Security & Loca
     expect(normalizeAuthApiOrigin('javascript:alert(1)')).toBeNull();
 
     expect(isCrossSiteOriginPair('https://novaka.pages.dev', 'https://novel-agent-mcp-staging.example.workers.dev')).toBe(true);
-    expect(isCrossSiteOriginPair('https://app.novelagent.example', 'https://auth.novelagent.example')).toBe(false);
+    expect(isCrossSiteOriginPair('https://app.novelagent.example', 'https://auth.novelagent.example')).toBe(true);
+    expect(
+      isCrossSiteOriginPair('https://app.novelagent.example', 'https://auth.novelagent.example', {
+        knownSameSiteDomains: ['novelagent.example'],
+      })
+    ).toBe(false);
     expect(isCrossSiteOriginPair('http://127.0.0.1:3000', 'http://localhost:8787')).toBe(false);
   });
 

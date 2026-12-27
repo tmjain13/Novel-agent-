@@ -27,7 +27,7 @@ function collectDistFiles(dir: string, baseDir: string): string[] {
       results.push(...collectDistFiles(fullPath, baseDir));
     } else {
       const rel = '/' + path.relative(baseDir, fullPath).replace(/\\/g, '/');
-      if (rel !== '/sw.js' && /\.(js|css|html|json|svg|png|ico|woff2?)$/i.test(rel)) {
+      if (rel !== '/sw.js' && rel !== '/_routes.json' && /\.(js|css|html|json|svg|png|ico|woff2?)$/i.test(rel)) {
         results.push(rel);
       }
     }

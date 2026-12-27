@@ -156,6 +156,24 @@ CREATE TABLE IF NOT EXISTS oauth_csrf_tokens (
 );
 CREATE INDEX IF NOT EXISTS idx_csrf_expiry ON oauth_csrf_tokens(expires_at);
 
+CREATE TABLE IF NOT EXISTS oauth_auth_transactions (
+  tx_hash TEXT PRIMARY KEY,
+  client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  code_challenge_method TEXT NOT NULL CHECK (code_challenge_method = 'S256'),
+  scope TEXT NOT NULL,
+  state TEXT NOT NULL,
+  resource_audience TEXT NOT NULL,
+  nonce TEXT,
+  user_id TEXT,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  consumed_at INTEGER,
+  FOREIGN KEY (client_id) REFERENCES oauth_clients(client_id)
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tx_expiry ON oauth_auth_transactions(expires_at);
+
 CREATE TABLE IF NOT EXISTS rate_limits (
   bucket_key TEXT NOT NULL,
   window_start INTEGER NOT NULL,

@@ -43,7 +43,7 @@ export const AI_HOST_COMPATIBILITY_REGISTRY: readonly AiHostCompatibilityProfile
     locallyTested: true,
     liveVerified: false,
     planEligibility: 'Requires a ChatGPT plan/workspace that enables custom remote MCP apps / developer mode.',
-    authNotes: 'Uses RFC 8414/9728 metadata, DCR (/v2/oauth/register) or Client ID Metadata Document, PKCE S256.',
+    authNotes: 'Uses RFC 8414/9728 metadata, DCR (/v2/oauth/register), and PKCE S256. Client ID Metadata Document (CIMD) is not currently enabled (client_id_metadata_document_supported: false).',
     limitations: [
       'Requires deployed public HTTPS endpoint (not reachable on localhost).',
       'Live connection has NOT been verified yet — pending explicit Worker deployment approval.',
@@ -249,7 +249,7 @@ export function generateHostSetupGuide(hostId: AiHostId, configuredBaseOrigin?: 
     ],
     troubleshooting: [
       ...profile.limitations,
-      'If OAuth discovery fails, confirm /.well-known/oauth-authorization-server and /.well-known/oauth-protected-resource return HTTP 200 over HTTPS.',
+      'If OAuth discovery fails, confirm /.well-known/oauth-authorization-server, /.well-known/oauth-protected-resource, and /.well-known/oauth-protected-resource/v2/mcp return HTTP 200 over HTTPS.',
       'Keep ENABLE_REMOTE_WRITES="false" until out-of-band human approval flows are live-tested.',
     ],
     liveVerified: profile.liveVerified,

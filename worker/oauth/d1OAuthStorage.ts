@@ -6,6 +6,7 @@ import {
   AuthorizationCodeRecord,
   ConsentAuditRecord,
   McpClientGrantRecord,
+  OAuthAuthTransactionRecord,
   OAuthClientRecord,
   PendingLocalExecutionRequest,
   RefreshFamilyRecord,
@@ -505,6 +506,89 @@ export class D1OAuthStorage implements OAuthStorage {
         'UPDATE oauth_csrf_tokens SET consumed_at = ? WHERE token_hash = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ?'
       )
       .bind(now, tokenHash, userId, now)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async saveAuthTransaction(tx: OAuthAuthTransactionRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO oauth_auth_transactions (
+          tx_hash, client_id, redirect_uri, code_challenge, code_challenge_method,
+          scope, state, resource_audience, nonce, user_id, created_at, expires_at, consumed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        tx.txHash,
+        tx.clientId,
+        tx.redirectUri,
+        tx.codeChallenge,
+        tx.codeChallengeMethod,
+        tx.scopes.join(' '),
+        tx.state,
+        tx.resourceAudience,
+        tx.nonce,
+        tx.userId,
+        tx.createdAt,
+        tx.expiresAt,
+        tx.consumedAt
+      )
+      .run();
+  }
+
+  async getAuthTransaction(txHash: string): Promise<OAuthAuthTransactionRecord | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT tx_hash, client_id, redirect_uri, code_challenge, code_challenge_method,
+                scope, state, resource_audience, nonce, user_id, created_at, expires_at, consumed_at
+         FROM oauth_auth_transactions WHERE tx_hash = ?`
+      )
+      .bind(txHash)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      txHash: String(row.tx_hash),
+      clientId: String(row.client_id),
+      redirectUri: String(row.redirect_uri),
+      codeChallenge: String(row.code_challenge),
+      codeChallengeMethod: 'S256',
+      scopes: String(row.scope ?? '').split(/\s+/).filter(Boolean),
+      state: String(row.state),
+      resourceAudience: String(row.resource_audience),
+      nonce: row.nonce ? String(row.nonce) : null,
+      userId: row.user_id ? String(row.user_id) : null,
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      consumedAt: row.consumed_at == null ? null : Number(row.consumed_at),
+    };
+  }
+
+  async bindAuthTransactionUser(txHash: string, userId: string, now: number): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE oauth_auth_transactions
+         SET user_id = ?
+         WHERE tx_hash = ?
+           AND consumed_at IS NULL
+           AND expires_at > ?
+           AND (user_id IS NULL OR user_id = ?)`
+      )
+      .bind(userId, txHash, now, userId)
+      .run();
+    return (res.meta?.changes ?? 0) === 1;
+  }
+
+  async consumeAuthTransaction(txHash: string, userId: string, now: number): Promise<boolean> {
+    const res = await this.db
+      .prepare(
+        `UPDATE oauth_auth_transactions
+         SET user_id = ?, consumed_at = ?
+         WHERE tx_hash = ?
+           AND consumed_at IS NULL
+           AND expires_at > ?
+           AND (user_id IS NULL OR user_id = ?)`
+      )
+      .bind(userId, now, txHash, now, userId)
       .run();
     return (res.meta?.changes ?? 0) === 1;
   }

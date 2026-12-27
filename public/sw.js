@@ -85,8 +85,13 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never cache sw.js itself
-  if (url.pathname === '/sw.js') {
+  // Never cache sw.js itself or same-origin auth/OAuth/MCP/discovery routes
+  if (
+    url.pathname === '/sw.js' ||
+    url.pathname.startsWith('/v2/') ||
+    url.pathname === '/v2' ||
+    url.pathname.startsWith('/.well-known/')
+  ) {
     return;
   }
 

@@ -59,6 +59,22 @@ export interface AuthorizationCodeRecord {
   consumedAt: number | null;
 }
 
+export interface OAuthAuthTransactionRecord {
+  txHash: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  codeChallengeMethod: 'S256';
+  scopes: string[];
+  state: string;
+  resourceAudience: string;
+  nonce: string | null;
+  userId: string | null;
+  createdAt: number;
+  expiresAt: number;
+  consumedAt: number | null;
+}
+
 export interface AccessTokenRecord {
   tokenHash: string;
   familyId: string;
