@@ -24,18 +24,190 @@ const ALL_14_VIEWS = [
 ];
 
 test.describe('Core Application Workflows (Synthetic Data Only)', () => {
-  test('@quick First launch loads cleanly with zero CSP, console, or runtime errors', async ({
+  test('@quick First launch loads Standalone AI Assistant + Context Guardian honestly with zero runtime errors', async ({
     page,
     qaReport,
-  }) => {
+  }, testInfo) => {
+    const isMobile = testInfo.project.name.includes('mobile');
     await page.goto('/');
-    await expect(page.getByRole('heading', { name: 'Start Writing in Seconds' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AI Execution Assistant' })).toBeVisible();
+
+    // Navigate to Context Guardian before any messages exist -> must honestly report Unknown
+    await navigateToView(page, 'Context Guardian', isMobile);
+    await expect(page.getByRole('heading', { name: 'Universal Context Guardian' })).toBeVisible();
+    await expect(page.getByTestId('context-source-label')).toHaveText('Source: Unknown');
+
+    // Paste transcript excerpt -> must switch cleanly to Estimated
+    await page
+      .getByLabel(/External Conversation Transcript/i)
+      .fill('User: Verify standalone Context Guardian token estimation locally.');
+    await expect(page.getByTestId('context-source-label')).toHaveText('Source: Estimated');
+
+    // Build Smart Handoff -> verify portable preview & restore round-trip
+    await page.getByRole('button', { name: 'Build Smart Handoff' }).click();
+    const preview = page.getByTestId('smart-handoff-preview');
+    await expect(preview).toBeVisible();
+    const handoffText = await preview.innerText();
+    expect(handoffText).toContain('# SMART HANDOFF');
+    await page.getByLabel(/Restore From Handoff/i).fill(handoffText);
+    await page.getByRole('button', { name: 'Restore Handoff Package' }).click();
+    await expect(page.getByText(/Restored handoff/i)).toBeVisible();
+
+    // Navigate to Executions -> verify live capability matrix, run safe local read task, and run recovery scan
+    await navigateToView(page, 'Executions', isMobile);
+    await expect(page.getByRole('heading', { name: 'Execution Engine & Observability' })).toBeVisible();
+    await expect(page.getByTestId('matrix-total-count')).not.toHaveText('0');
+    await page.getByRole('button', { name: 'Show Matrix' }).click();
+    await expect(page.getByRole('table')).toBeVisible();
+    await page.getByRole('button', { name: 'Run Task' }).click();
+    await expect(page.getByTestId('exec-last-result')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('exec-verification-badge')).toContainText('completed');
+    await page.getByRole('button', { name: /Scan & Recover Interrupted Tasks/i }).click();
+    await expect(page.getByTestId('recovery-report-section')).toBeVisible();
+
+    // Navigate to AI Hosts -> verify honest lifecycle stages (Consumer Gemini Unsupported, ChatGPT Registered)
+    await navigateToView(page, 'AI Hosts', isMobile);
+    await expect(page.getByRole('heading', { name: 'AI Hosts Compatibility' })).toBeVisible();
+    await expect(page.getByText('Unsupported').first()).toBeVisible();
+    await expect(page.getByText('Registered').first()).toBeVisible();
+
+    // Return to Assistant & run local connected services audit -> verify 5-stage pipeline reaches Completed
+    await navigateToView(page, 'Assistant', isMobile);
+    await page.getByRole('button', { name: 'Inspect Connected Services' }).click();
+    await expect(page.getByText('Verified Local Execution Report:')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('execution-stage-label')).toHaveText('Completed');
 
     const csp = await readCapturedCspViolations(page, qaReport);
     expect(csp, `CSP violations found: ${csp.join('; ')}`).toHaveLength(0);
     expect(qaReport.pageErrors, `Page errors: ${qaReport.pageErrors.join('; ')}`).toHaveLength(0);
     expect(qaReport.consoleErrors, `Console errors: ${qaReport.consoleErrors.join('; ')}`).toHaveLength(0);
     expect(qaReport.failedRequests, `Failed requests: ${qaReport.failedRequests.join('; ')}`).toHaveLength(0);
+  });
+
+  test('@quick Connected Services reports truthful states and offline Guided First-Run Test honestly', async ({
+    page,
+    qaReport,
+  }, testInfo) => {
+    const isMobile = testInfo.project.name.includes('mobile');
+    await page.goto('/');
+    await navigateToView(page, 'Connected Services', isMobile);
+    await expect(page.getByRole('heading', { name: 'Connected Services' })).toBeVisible();
+
+    const cards = page.getByLabel('Connection status cards');
+    await expect(cards).toContainText('Local Companion');
+    await expect(cards).toContainText('Disconnected');
+    await expect(cards).toContainText('Browser');
+    await expect(cards).toContainText('Unavailable');
+    await expect(cards).toContainText('GitHub');
+    await expect(cards).toContainText('Cloudflare');
+    await expect(cards).toContainText('Files');
+    await expect(cards).toContainText('Available');
+    await expect(cards).toContainText(/Android PWA cannot control the phone OS/i);
+
+    await page.getByRole('button', { name: 'Run Guided First-Run Test' }).click();
+    await expect(page.getByText(/Result: Disconnected \(Offline\)/i).first()).toBeVisible({ timeout: 10_000 });
+    await expect(cards).toContainText('Disconnected');
+
+    const hasOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1
+    );
+    expect(hasOverflow, 'Connected Services overflowed viewport horizontally').toBe(false);
+
+    const csp = await readCapturedCspViolations(page, qaReport);
+    expect(csp, `CSP violations found: ${csp.join('; ')}`).toHaveLength(0);
+    expect(qaReport.pageErrors, `Page errors: ${qaReport.pageErrors.join('; ')}`).toHaveLength(0);
+  });
+
+  test('@quick Diagnostics, Read-Only Acceptance Test, Recovery Help & First-Run Setup Guide work honestly', async ({
+    page,
+    qaReport,
+  }, testInfo) => {
+    const isMobile = testInfo.project.name.includes('mobile');
+    await page.goto('/');
+    await navigateToView(page, 'Diagnostics', isMobile);
+    await expect(page.getByRole('heading', { name: /Diagnostics & Readiness/i })).toBeVisible();
+
+    const diagGrid = page.getByLabel('Unified diagnostics results');
+    await expect(diagGrid).toContainText('Local Companion (127.0.0.1)');
+    await expect(diagGrid).toContainText('Unknown');
+    await expect(diagGrid).toContainText('Unsupported');
+
+    // Run Read-Only Acceptance Test without external inputs -> honest PASS (Files) & NOT TESTED / BLOCKED
+    await page.getByRole('tab', { name: 'Read-Only Acceptance Test' }).click();
+    await page.getByRole('button', { name: 'Run Read-Only Acceptance Test' }).click();
+    const results = page.getByLabel('Read-only acceptance results');
+    await expect(results).toBeVisible();
+    await expect(results).toContainText('Local Files Connector (Read-Only)');
+    await expect(results).toContainText('NOT TESTED');
+    await expect(results).toContainText('BLOCKED');
+
+    // Check Failure Recovery playbooks
+    await page.getByRole('tab', { name: 'Failure Recovery' }).click();
+    const recovery = page.getByLabel('Failure recovery playbooks');
+    await expect(recovery).toContainText('Lost Local Companion Connection');
+    await expect(recovery).toContainText('Expired or Rejected Pairing');
+    await expect(recovery).toContainText(/never retried automatically/i);
+
+    // Open First-Run Setup Guide and verify Skip Setup closes cleanly
+    await page.getByRole('button', { name: 'Open Setup Guide' }).click();
+    await expect(page.getByRole('dialog', { name: 'Welcome to Novel Agent' })).toBeVisible();
+    await page.getByRole('button', { name: 'Skip Setup' }).click();
+    await expect(page.getByRole('dialog', { name: 'Welcome to Novel Agent' })).toBeHidden();
+
+    const hasOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1
+    );
+    expect(hasOverflow, 'Diagnostics view overflowed viewport horizontally').toBe(false);
+
+    const csp = await readCapturedCspViolations(page, qaReport);
+    expect(csp, `CSP violations found: ${csp.join('; ')}`).toHaveLength(0);
+    expect(qaReport.pageErrors, `Page errors: ${qaReport.pageErrors.join('; ')}`).toHaveLength(0);
+  });
+
+  test('@quick Non-blocking first-run banner persists Skip Setup and enforces 48px targets & zero 360px overflow', async ({
+    page,
+    qaReport,
+  }) => {
+    await page.setViewportSize({ width: 360, height: 740 });
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: 'AI Execution Assistant' })).toBeVisible();
+
+    const banner = page.getByRole('region', { name: 'First-run setup guide' });
+    await expect(banner).toBeVisible();
+
+    // Check key mobile header + banner buttons meet >= 48px height touch targets
+    const heights = await page.evaluate(() => {
+      const targets = [
+        document.querySelector('button[aria-label="Open navigation menu"]'),
+        document.querySelector('button[aria-label="Toggle Light/Dark Theme"]'),
+        Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'AI Keys') ?? null,
+        Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Start Setup Guide') ?? null,
+        Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Skip Setup') ?? null,
+      ];
+      return targets.map((el) => (el ? el.getBoundingClientRect().height : 0));
+    });
+    for (const h of heights) {
+      expect(h, `Expected primary touch target >= 48px, got ${h}px`).toBeGreaterThanOrEqual(48);
+    }
+
+    const overflow360 = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1
+    );
+    expect(overflow360, 'Assistant view overflowed horizontally at 360px width').toBe(false);
+
+    // Dismiss via Skip Setup and verify persistence after reload
+    await banner.getByRole('button', { name: 'Skip Setup' }).click();
+    await expect(banner).toBeHidden();
+    const stored = await page.evaluate(() => localStorage.getItem('novel_agent_onboarding_v1'));
+    expect(stored).toContain('"status":"skipped"');
+
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'AI Execution Assistant' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'First-run setup guide' })).toBeHidden();
+
+    const csp = await readCapturedCspViolations(page, qaReport);
+    expect(csp, `CSP violations found: ${csp.join('; ')}`).toHaveLength(0);
+    expect(qaReport.pageErrors, `Page errors: ${qaReport.pageErrors.join('; ')}`).toHaveLength(0);
   });
 
   test('@quick @full Creates synthetic project, edits chapter, reloads & verifies persistence, then exports JSON', async ({

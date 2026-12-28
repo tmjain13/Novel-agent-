@@ -41,6 +41,10 @@ export class BrowserManager {
     return Boolean(this.browser && this.browser.isConnected());
   }
 
+  hasChromiumExecutable(): boolean {
+    return Boolean(resolveChromiumExecutable());
+  }
+
   async launch(): Promise<{ launched: boolean; version: string }> {
     if (this.browser && this.browser.isConnected()) {
       return { launched: true, version: this.browser.version() };

@@ -143,8 +143,29 @@ export async function assertNoHorizontalOverflow(page: Page, label: string): Pro
   ).toBeLessThanOrEqual(overflow.innerWidth + 2);
 }
 
+export async function openLegacyNovelStudio(page: Page): Promise<void> {
+  const studioTitleInput = page.getByPlaceholder('Untitled Project...');
+  if (await studioTitleInput.isVisible().catch(() => false)) {
+    return;
+  }
+  const directBtn = page.getByRole('button', { name: 'Open Legacy Novel Studio' });
+  if (await directBtn.isVisible().catch(() => false)) {
+    await directBtn.click();
+  } else {
+    const menuBtn = page.getByRole('button', { name: 'Open navigation menu' });
+    if (await menuBtn.isVisible().catch(() => false)) {
+      await menuBtn.click();
+      const navDialog = page.getByRole('dialog', { name: 'Workspace Navigation' });
+      await expect(navDialog).toBeVisible();
+      await navDialog.getByRole('button', { name: 'Open Legacy Novel Studio' }).click();
+    }
+  }
+  await expect(page.getByRole('heading', { name: 'Start Writing in Seconds' })).toBeVisible({ timeout: 15_000 });
+}
+
 export async function createSyntheticProject(page: Page, title: string): Promise<void> {
   await page.goto('/');
+  await openLegacyNovelStudio(page);
   await page.getByPlaceholder('Untitled Project...').fill(title);
   await page.getByRole('button', { name: 'Start Blank Project' }).click();
   await expect(page.getByLabel('Chapter Title')).toBeVisible({ timeout: 15_000 });

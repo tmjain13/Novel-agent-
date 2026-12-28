@@ -169,11 +169,13 @@ export const AI_HOST_COMPATIBILITY_REGISTRY: readonly AiHostCompatibilityProfile
 export interface HostSetupGuide {
   hostId: AiHostId;
   hostName: string;
+  directMcpSupport: boolean;
   endpoint: string | null;
   transport: string;
   authMethod: string;
   recommendedScopes: string[];
   steps: string[];
+  verificationSteps: string[];
   troubleshooting: string[];
   liveVerified: boolean;
   configSnippet: string | null;
@@ -197,6 +199,7 @@ export function generateHostSetupGuide(hostId: AiHostId, configuredBaseOrigin?: 
     return {
       hostId: profile.id,
       hostName: profile.name,
+      directMcpSupport: false,
       endpoint: null,
       transport: 'unsupported_direct',
       authMethod: 'none',
@@ -204,6 +207,9 @@ export function generateHostSetupGuide(hostId: AiHostId, configuredBaseOrigin?: 
       steps: [
         'Direct custom remote MCP connection is not assumed supported in the consumer Gemini app.',
         'Use Gemini CLI, Antigravity, or a custom MCP-compatible host instead.',
+      ],
+      verificationSteps: [
+        'No custom MCP URL verification applies because consumer Gemini does not support arbitrary custom MCP servers.',
       ],
       troubleshooting: profile.limitations,
       liveVerified: false,
@@ -233,9 +239,10 @@ export function generateHostSetupGuide(hostId: AiHostId, configuredBaseOrigin?: 
   return {
     hostId: profile.id,
     hostName: profile.name,
+    directMcpSupport: true,
     endpoint,
-    transport: 'Streamable HTTP (JSON-RPC 2.0)',
-    authMethod: 'OAuth 2.1 + PKCE S256',
+    transport: profile.transport === 'streamable_http' ? 'Streamable HTTP (JSON-RPC 2.0)' : 'Streamable HTTP or Local Stdio Bridge',
+    authMethod: profile.oauthSupport === 'oauth_2_1_pkce' ? 'OAuth 2.1 + PKCE S256' : 'OAuth 2.1 + PKCE S256 (or short-lived local token)',
     recommendedScopes,
     steps: [
       `1. Open ${profile.name} MCP / custom connector settings.`,
@@ -247,6 +254,12 @@ export function generateHostSetupGuide(hostId: AiHostId, configuredBaseOrigin?: 
       '5. Run novel.capabilities.list to confirm read-only tool discovery and user identity binding.',
       '6. Verify a revoked token fails cleanly before enabling any additional access.',
     ],
+    verificationSteps: [
+      'Confirm /.well-known/oauth-authorization-server returns HTTP 200 JSON (not HTML).',
+      'Confirm novel.capabilities.list lists read-only capabilities with your authenticated identity.',
+      'Confirm remote write actions remain rejected while ENABLE_REMOTE_WRITES=false.',
+      'Revoke the test session token and confirm the next MCP call returns HTTP 401.',
+    ],
     troubleshooting: [
       ...profile.limitations,
       'If OAuth discovery fails, confirm /.well-known/oauth-authorization-server, /.well-known/oauth-protected-resource, and /.well-known/oauth-protected-resource/v2/mcp return HTTP 200 over HTTPS.',
@@ -256,3 +269,88 @@ export function generateHostSetupGuide(hostId: AiHostId, configuredBaseOrigin?: 
     configSnippet,
   };
 }
+
+export type HostLifecycleStage =
+  | 'Unsupported'
+  | 'Registered'
+  | 'Configured'
+  | 'Authenticated'
+  | 'Connected'
+  | 'Tested';
+
+export interface HostLifecycleEvaluation {
+  hostId: AiHostId;
+  stage: HostLifecycleStage;
+  badges: {
+    registered: boolean;
+    configured: boolean;
+    authenticated: boolean;
+    connected: boolean;
+    tested: boolean;
+  };
+  reason: string;
+}
+
+/**
+ * Strictly distinguishes Registered vs Configured vs Authenticated vs Connected vs Tested.
+ * Never marks a host as Connected or Tested merely because it appears in the registry.
+ */
+export function evaluateAiHostLifecycle(
+  profile: AiHostCompatibilityProfile,
+  runtimeState?: {
+    hasConfiguredOrigin?: boolean;
+    authenticated?: boolean;
+    connected?: boolean;
+    liveTested?: boolean;
+  }
+): HostLifecycleEvaluation {
+  if (!profile.supported) {
+    return {
+      hostId: profile.id,
+      stage: 'Unsupported',
+      badges: {
+        registered: true,
+        configured: false,
+        authenticated: false,
+        connected: false,
+        tested: false,
+      },
+      reason: 'Direct custom MCP URL connection is not supported in this consumer app.',
+    };
+  }
+
+  const configured = Boolean(runtimeState?.hasConfiguredOrigin);
+  const authenticated = configured && Boolean(runtimeState?.authenticated);
+  const connected = authenticated && Boolean(runtimeState?.connected);
+  const tested = connected && (Boolean(runtimeState?.liveTested) || profile.liveVerified);
+
+  let stage: HostLifecycleStage = 'Registered';
+  let reason = 'Host profile exists in registry; configure a deployed HTTPS origin first.';
+  if (tested) {
+    stage = 'Tested';
+    reason = 'Live end-to-end host interoperability verified.';
+  } else if (connected) {
+    stage = 'Connected';
+    reason = 'Active MCP session connected; live tool verification pending.';
+  } else if (authenticated) {
+    stage = 'Authenticated';
+    reason = 'OAuth token authorized; MCP handshake not yet confirmed.';
+  } else if (configured) {
+    stage = 'Configured';
+    reason = 'HTTPS MCP endpoint configured; OAuth sign-in not yet completed.';
+  }
+
+  return {
+    hostId: profile.id,
+    stage,
+    badges: {
+      registered: true,
+      configured,
+      authenticated,
+      connected,
+      tested,
+    },
+    reason,
+  };
+}
+

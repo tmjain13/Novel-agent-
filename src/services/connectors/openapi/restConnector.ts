@@ -4,8 +4,8 @@ import {
   ConnectorStatus,
   UniversalConnector,
 } from '../../agent/connectorTypes';
-import { VerificationStatus } from '../../agent/contracts';
 import { ExecutionError, ExecutionErrorCode } from '../../agent/executionErrors';
+import { verifyOpenApiOutcome } from '../../agent/executionVerifiers';
 import {
   CapabilityAvailability,
   CapabilityExecutionEnvironment,
@@ -276,6 +276,7 @@ export function createRestOpenApiConnector(config: RestConnectorConfig): Univers
 
       const raw = {
         status: res.status,
+        contentType,
         url: res.url,
         byteLength: res.byteLength,
         data: parsedBody,
@@ -284,14 +285,7 @@ export function createRestOpenApiConnector(config: RestConnectorConfig): Univers
       return { raw, envelope: wrapped.envelope, schemaValid: wrapped.schemaValid };
     },
     async verify(req, result) {
-      const obj = (result.raw && typeof result.raw === 'object' ? result.raw : {}) as Record<string, unknown>;
-      const status = Number(obj.status || 0);
-      return {
-        outcome: status >= 200 && status < 300 ? VerificationStatus.Completed : VerificationStatus.Failed,
-        method: 'openapi_http_status_check',
-        evidenceRefs: [`connector:${connectorId}`, `http:${status}`, `op:${req.operation}`],
-        explanation: `REST endpoint responded with HTTP ${status}.`,
-      };
+      return verifyOpenApiOutcome(req.operation, result.raw);
     },
     async dispose() {
       connected = false;

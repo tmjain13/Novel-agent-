@@ -32,6 +32,8 @@ const ALLOWED_COMMANDS = new Set<BrowserCommandName>([
   'browser.page.text',
   'browser.page.links',
   'browser.page.headings',
+  'browser.page.find_text',
+  'browser.page.metadata',
   'browser.page.screenshot',
   'browser.element.inspect',
   'browser.element.click',
@@ -312,6 +314,12 @@ export class CompanionCommandRouter {
           break;
         case 'browser.page.headings':
           result = await this.adapter.inspectPage(session, 'headings');
+          break;
+        case 'browser.page.find_text':
+          result = await this.adapter.findText(session, params.query, params.caseSensitive === true);
+          break;
+        case 'browser.page.metadata':
+          result = await this.adapter.inspectPageMetadata(session);
           break;
         case 'browser.page.screenshot':
           result = await this.adapter.captureScreenshot(session, params.fullPage === true);

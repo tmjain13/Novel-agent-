@@ -12,6 +12,7 @@ import {
   CapabilityExecutionEnvironment,
 } from '../../agent/permissionTypes';
 import { wrapUntrustedToolOutput } from '../../agent/toolSanitizer';
+import { verifyBrowserOutcome } from '../../agent/executionVerifiers';
 import {
   BrowserCompanionClient,
   CompanionApprovalPayload,
@@ -204,6 +205,40 @@ export const BROWSER_COMPANION_CAPABILITIES: ConnectorCapabilitySpec[] = [
     },
     verificationMethod: 'dom_body_text_read',
     tags: ['inspection', 'read'],
+  }),
+  makeCapSpec('page.find_text', 'browser.page.find_text', 'Find Visible Page Text', 'Search visible page text safely without page.evaluate(), returning match count and bounded sanitized snippets.', {
+    accessMode: CapabilityAccessMode.Read,
+    riskLevel: RiskLevel.Low,
+    requiresApproval: false,
+    reversible: true,
+    idempotent: true,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId', 'query'],
+      properties: {
+        sessionId: { type: 'string', minLength: 1, maxLength: 120 },
+        query: { type: 'string', minLength: 1, maxLength: 200 },
+        caseSensitive: { type: 'boolean' },
+      },
+    },
+    verificationMethod: 'dom_text_search_check',
+    tags: ['inspection', 'search', 'read'],
+  }),
+  makeCapSpec('page.metadata', 'browser.page.metadata', 'Inspect Page Metadata & Challenges', 'Read sanitized URL, title, description, lang, canonical, and passively detect login/CAPTCHA challenges without bypassing them.', {
+    accessMode: CapabilityAccessMode.Read,
+    riskLevel: RiskLevel.Low,
+    requiresApproval: false,
+    reversible: true,
+    idempotent: true,
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['sessionId'],
+      properties: { sessionId: { type: 'string', minLength: 1, maxLength: 120 } },
+    },
+    verificationMethod: 'dom_metadata_read',
+    tags: ['inspection', 'metadata', 'read'],
   }),
   makeCapSpec('page.screenshot', 'browser.page.screenshot', 'Capture Page Screenshot', 'Capture bounded PNG screenshot with SHA-256 verification metadata.', {
     accessMode: CapabilityAccessMode.Read,
@@ -459,9 +494,16 @@ export function createBrowserCompanionConnector(
       };
     },
     async verify(req, result) {
-      if (result.verificationRef) return result.verificationRef;
       const obj = (result.raw && typeof result.raw === 'object' ? result.raw : {}) as Record<string, unknown>;
+      const dataObj = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : obj;
+      if (dataObj.authChallengeDetected === true) {
+        return verifyBrowserOutcome(req.operation, dataObj);
+      }
+      if (result.verificationRef) return result.verificationRef;
       const outcome = typeof obj.outcome === 'string' ? obj.outcome : 'not_verifiable';
+      if (outcome === 'completed') {
+        return verifyBrowserOutcome(req.operation, dataObj);
+      }
       return {
         outcome: mapCompanionOutcomeToVerification(outcome),
         method: 'companion_independent_check',

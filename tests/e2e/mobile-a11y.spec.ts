@@ -21,9 +21,19 @@ test.describe('Responsive Layout, Mobile Touch & Accessibility Smoke Checks', ()
     const tag = isMobile ? 'mobile' : 'desktop';
 
     await page.goto('/');
-    await expect(page.getByRole('heading', { name: 'Start Writing in Seconds' })).toBeVisible();
-    await assertNoHorizontalOverflow(page, `${tag} first-launch`);
-    await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${tag}-first-launch.png`), fullPage: false });
+    await expect(page.getByRole('heading', { name: 'AI Execution Assistant' })).toBeVisible();
+    await assertNoHorizontalOverflow(page, `${tag} assistant-home`);
+    await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${tag}-assistant-home.png`), fullPage: false });
+
+    await navigateToView(page, 'Context Guardian', isMobile);
+    await expect(page.getByRole('heading', { name: 'Universal Context Guardian' })).toBeVisible();
+    await assertNoHorizontalOverflow(page, `${tag} context-guardian`);
+    await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${tag}-context-guardian.png`), fullPage: false });
+
+    await navigateToView(page, 'Executions', isMobile);
+    await expect(page.getByRole('heading', { name: 'Execution Engine & Observability' })).toBeVisible();
+    await assertNoHorizontalOverflow(page, `${tag} executions`);
+    await page.screenshot({ path: path.join(SCREENSHOT_DIR, `${tag}-executions.png`), fullPage: false });
 
     await createSyntheticProject(page, 'QA Layout Story');
     await assertNoHorizontalOverflow(page, `${tag} manuscript`);

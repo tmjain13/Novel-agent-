@@ -29,4 +29,8 @@ Optional environment flags:
 - `NOVEL_COMPANION_HEADLESS=false` — show the controlled browser window (useful for manual sign-in)
 - `NOVEL_COMPANION_ALLOW_LOCALHOST=true` — allow explicit local-development test sites on `127.0.0.1` / `localhost`
 
-After startup, copy the printed **Challenge ID** and **one-time Pairing Token** into **Novel Agent → Settings → Local Execution Companion** and click **Confirm Pair**.
+After startup, copy the printed **Challenge ID** and **one-time Pairing Token** into **Novel Agent → Connected Services → Local Execution Companion** and click **Confirm Pair**.
+
+## Platform Compatibility
+- **Windows / macOS / Linux (Desktop):** Supported via Node.js 20+ and Playwright Chromium launched manually by the user on `127.0.0.1`.
+- **Android PWA:** Cannot run a local Node.js companion or control the phone OS directly. The PWA remains fully functional for Assistant chat, local files, Context Guardian, and approved cloud/API connectors without the companion.

@@ -25,6 +25,7 @@ export const MAX_OAUTH_BODY_BYTES = 16 * 1024;
 export const MAX_MCP_BODY_BYTES = 256 * 1024;
 
 export interface PlatformWorkerEnv {
+  ENVIRONMENT?: string;
   ISSUER_ORIGIN?: string;
   ALLOWED_ORIGINS?: string;
   GOOGLE_OAUTH_CLIENT_ID?: string;
@@ -47,15 +48,114 @@ const SECURITY_HEADERS: Record<string, string> = {
   'Referrer-Policy': 'no-referrer',
 };
 
-function getCorsOrigin(request: Request, env: PlatformWorkerEnv): string | null {
+export const PRODUCTION_PAGES_ORIGIN = 'https://novaka.pages.dev';
+
+export function isStagingEnvironment(env: Pick<PlatformWorkerEnv, 'ENVIRONMENT'>): boolean {
+  return (env.ENVIRONMENT ?? '').trim().toLowerCase() === 'staging';
+}
+
+export function normalizeExactOrigin(
+  raw: string,
+  options: { requireHttps: boolean }
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '*' || /\s/.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.username || parsed.password) return null;
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+  if (options.requireHttps) {
+    if (parsed.protocol !== 'https:') return null;
+  } else if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+  if (!parsed.hostname || parsed.hostname.includes('*')) return null;
+  return parsed.origin;
+}
+
+export function parseAllowedOrigins(env: PlatformWorkerEnv): {
+  origins: string[];
+  error: string | null;
+  status: number;
+} {
+  if (isStagingEnvironment(env)) {
+    const rawList = env.ALLOWED_ORIGINS?.trim() ?? '';
+    if (!rawList) {
+      return { origins: [], error: 'staging_allowed_origins_required', status: 503 };
+    }
+    const entries = rawList.split(',').map((s) => s.trim()).filter(Boolean);
+    if (entries.length === 0) {
+      return { origins: [], error: 'staging_allowed_origins_required', status: 503 };
+    }
+    const origins: string[] = [];
+    for (const entry of entries) {
+      const normalized = normalizeExactOrigin(entry, { requireHttps: true });
+      if (!normalized) {
+        return { origins: [], error: 'staging_allowed_origins_invalid', status: 503 };
+      }
+      if (normalized === PRODUCTION_PAGES_ORIGIN) {
+        return { origins: [], error: 'staging_production_origin_forbidden', status: 503 };
+      }
+      if (!origins.includes(normalized)) {
+        origins.push(normalized);
+      }
+    }
+    return { origins, error: null, status: 200 };
+  }
+
+  const rawList = env.ALLOWED_ORIGINS ?? PRODUCTION_PAGES_ORIGIN;
+  const origins: string[] = [];
+  for (const entry of rawList.split(',')) {
+    const normalized = normalizeExactOrigin(entry, { requireHttps: false });
+    if (normalized && !origins.includes(normalized)) {
+      origins.push(normalized);
+    }
+  }
+  return { origins, error: null, status: 200 };
+}
+
+export function resolveIssuerOrigin(
+  requestUrl: URL,
+  env: PlatformWorkerEnv
+): { issuer: string | null; error: string | null; status: number } {
+  const configured = env.ISSUER_ORIGIN?.trim() ?? '';
+  if (isStagingEnvironment(env)) {
+    if (!configured) {
+      return { issuer: null, error: 'staging_issuer_origin_required', status: 503 };
+    }
+    const normalized = normalizeExactOrigin(configured, { requireHttps: true });
+    if (!normalized) {
+      return { issuer: null, error: 'staging_issuer_origin_invalid', status: 503 };
+    }
+    if (normalized === PRODUCTION_PAGES_ORIGIN) {
+      return { issuer: null, error: 'staging_production_origin_forbidden', status: 503 };
+    }
+    return { issuer: normalized, error: null, status: 200 };
+  }
+
+  if (requestUrl.hostname === 'novel-agent-internal' && !configured) {
+    return { issuer: null, error: 'issuer_origin_required', status: 503 };
+  }
+  if (!configured) {
+    return { issuer: requestUrl.origin, error: null, status: 200 };
+  }
+  const normalized = normalizeExactOrigin(configured, { requireHttps: false });
+  if (!normalized) {
+    return { issuer: null, error: 'issuer_origin_invalid', status: 503 };
+  }
+  return { issuer: normalized, error: null, status: 200 };
+}
+
+function getCorsOrigin(request: Request, allowedOrigins: string[]): string | null {
   const origin = request.headers.get('Origin');
   if (!origin) return null;
-  const allowList = (env.ALLOWED_ORIGINS ?? 'https://novaka.pages.dev')
-    .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
-    .filter((s) => s && s !== '*');
-  const norm = origin.trim().replace(/\/+$/, '');
-  return allowList.includes(norm) ? norm : null;
+  const norm = normalizeExactOrigin(origin, { requireHttps: false });
+  if (!norm) return null;
+  return allowedOrigins.includes(norm) ? norm : null;
 }
 
 function isDisallowedCrossOriginPost(
@@ -66,9 +166,10 @@ function isDisallowedCrossOriginPost(
 ): boolean {
   const origin = request.headers.get('Origin');
   if (origin) {
-    const norm = origin.trim().replace(/\/+$/, '');
-    if (norm === requestOrigin.replace(/\/+$/, '')) return false;
-    if (issuerOrigin && norm === issuerOrigin.replace(/\/+$/, '')) return false;
+    const norm = normalizeExactOrigin(origin, { requireHttps: false });
+    if (!norm) return true;
+    if (norm === normalizeExactOrigin(requestOrigin, { requireHttps: false })) return false;
+    if (issuerOrigin && norm === normalizeExactOrigin(issuerOrigin, { requireHttps: false })) return false;
     return corsOrigin === null;
   }
   const secFetchSite = (request.headers.get('Sec-Fetch-Site') ?? '').trim().toLowerCase();
@@ -517,19 +618,30 @@ export function createPlatformWorkerHandler(defaults?: {
 
   return async function handleRequest(request: Request, env: PlatformWorkerEnv = {}): Promise<Response> {
     const url = new URL(request.url);
-    const corsOrigin = getCorsOrigin(request, env);
-    const configuredIssuer = env.ISSUER_ORIGIN?.trim();
-    if (url.hostname === 'novel-agent-internal' && !configuredIssuer) {
-      return jsonResponse(
-        503,
-        {
-          error: 'issuer_origin_required',
-          message: 'ISSUER_ORIGIN must be explicitly configured when accessed through a Cloudflare Service Binding.',
-        },
-        corsOrigin
-      );
+    const issuerResult = resolveIssuerOrigin(url, env);
+    if (issuerResult.error || !issuerResult.issuer) {
+      const msg =
+        issuerResult.error === 'staging_production_origin_forbidden'
+          ? 'Production origin is forbidden in staging ISSUER_ORIGIN.'
+          : issuerResult.error === 'staging_issuer_origin_invalid'
+            ? 'Staging ISSUER_ORIGIN must be a valid exact HTTPS origin.'
+            : issuerResult.error === 'issuer_origin_invalid'
+              ? 'ISSUER_ORIGIN must be a valid exact origin.'
+              : 'ISSUER_ORIGIN must be explicitly configured for this environment.';
+      return jsonResponse(issuerResult.status, { error: issuerResult.error, message: msg }, null);
     }
-    const issuer = (configuredIssuer || url.origin).replace(/\/+$/, '');
+    const allowedOriginsResult = parseAllowedOrigins(env);
+    if (allowedOriginsResult.error) {
+      const msg =
+        allowedOriginsResult.error === 'staging_production_origin_forbidden'
+          ? 'Production origin is forbidden in staging ALLOWED_ORIGINS.'
+          : allowedOriginsResult.error === 'staging_allowed_origins_invalid'
+            ? 'Staging ALLOWED_ORIGINS must contain only valid exact HTTPS origins.'
+            : 'ALLOWED_ORIGINS must be explicitly configured in staging.';
+      return jsonResponse(allowedOriginsResult.status, { error: allowedOriginsResult.error, message: msg }, null);
+    }
+    const corsOrigin = getCorsOrigin(request, allowedOriginsResult.origins);
+    const issuer = issuerResult.issuer;
     const identityStore = env.IDENTITY_STORE ?? sharedIdentity;
     const oauthStorage = env.OAUTH_STORAGE ?? sharedOAuth;
     const now = Date.now();

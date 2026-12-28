@@ -97,6 +97,85 @@ export function describeTarget(target: ElementTarget): string {
   return `${target.strategy}="${target.value}"`;
 }
 
+export interface PageChallengeReport {
+  loginRequired: boolean;
+  captchaDetected: boolean;
+  securityChallengeDetected: boolean;
+  authChallengeDetected: boolean;
+  reasons: string[];
+}
+
+const CAPTCHA_PHRASE_RE = /\b(captcha|verify you are human|i am not a robot|security check|checking your browser|attention required|cloudflare turnstile|recaptcha|hcaptcha)\b/i;
+const LOGIN_PHRASE_RE = /\b(sign in|log in|login required|two-factor|2fa|one-time passcode|enter your password|authentication required|session expired)\b/i;
+
+/**
+ * Passively detects login walls, CAPTCHAs, and security challenges using Playwright locators only.
+ * Never executes arbitrary page.evaluate() and NEVER attempts to bypass any challenge.
+ */
+export async function detectPageChallenges(page: Page): Promise<PageChallengeReport> {
+  const reasons: string[] = [];
+  let loginRequired = false;
+  let captchaDetected = false;
+  let securityChallengeDetected = false;
+
+  try {
+    const passwordFields = await page.locator('input[type="password"]').count();
+    if (passwordFields > 0) {
+      loginRequired = true;
+      reasons.push('password_input_present');
+    }
+  } catch {
+    // Ignore transient frame detach errors
+  }
+
+  try {
+    const captchaSelectors = [
+      'iframe[src*="recaptcha"]',
+      'iframe[src*="hcaptcha"]',
+      'iframe[src*="challenges.cloudflare.com"]',
+      '.g-recaptcha',
+      '.h-captcha',
+      '.cf-turnstile',
+      '[data-sitekey]',
+    ].join(', ');
+    const captchaNodes = await page.locator(captchaSelectors).count();
+    if (captchaNodes > 0) {
+      captchaDetected = true;
+      reasons.push('captcha_widget_present');
+    }
+  } catch {
+    // Ignore transient frame detach errors
+  }
+
+  try {
+    const title = await page.title().catch(() => '');
+    const snippet = (await page.locator('body').innerText({ timeout: 2_000 }).catch(() => '')).slice(0, 4_000);
+    const combined = `${title}\n${snippet}`;
+    if (CAPTCHA_PHRASE_RE.test(combined)) {
+      securityChallengeDetected = true;
+      if (/captcha|recaptcha|hcaptcha|turnstile/i.test(combined)) {
+        captchaDetected = true;
+      }
+      reasons.push('security_challenge_text_detected');
+    }
+    if (LOGIN_PHRASE_RE.test(title) || (loginRequired && LOGIN_PHRASE_RE.test(snippet))) {
+      loginRequired = true;
+      reasons.push('login_prompt_detected');
+    }
+  } catch {
+    // Ignore read errors during navigation transitions
+  }
+
+  const authChallengeDetected = loginRequired || captchaDetected || securityChallengeDetected;
+  return {
+    loginRequired,
+    captchaDetected,
+    securityChallengeDetected,
+    authChallengeDetected,
+    reasons: Array.from(new Set(reasons)),
+  };
+}
+
 /**
  * Computes a deterministic page-state hash for approval invalidation if the page changes.
  * Reads only non-sensitive metadata (origin, pathname, title, interactive element count).
@@ -242,8 +321,14 @@ export class PlaywrightAdapter {
       enforceOriginAllowlist: true,
     });
     await this.syncSessionState(session);
+    const challenges = await detectPageChallenges(session.page);
+    const flags: string[] = [];
+    if (challenges.authChallengeDetected) flags.push('auth_challenge_detected');
+    if (challenges.captchaDetected) flags.push('captcha_detected');
+    if (challenges.loginRequired) flags.push('login_required');
     const status = response?.status() ?? 0;
     const verified = finalUrl.origin === targetUrl.origin && status >= 200 && status < 400;
+    const summaryBase = `Verified final origin ${finalUrl.origin}, HTTP ${status}, title "${session.info.pageTitle ?? ''}".`;
     return {
       outcome: verified ? 'completed' : 'partially_completed',
       data: {
@@ -252,8 +337,9 @@ export class PlaywrightAdapter {
         httpStatus: status,
         title: session.info.pageTitle,
         pageStateHash: session.info.pageStateHash,
+        ...challenges,
       },
-      flags: [],
+      flags,
       targetDescription: targetUrl.toString(),
       beforeState: before,
       afterState: `${finalUrl.toString()} (HTTP ${status})`,
@@ -262,8 +348,14 @@ export class PlaywrightAdapter {
       verification: {
         method: 'navigation_url_title_status_check',
         verified,
-        summary: `Verified final origin ${finalUrl.origin}, HTTP ${status}, title "${session.info.pageTitle ?? ''}".`,
-        evidenceRefs: [`url:${finalUrl.toString()}`, `http:${status}`],
+        summary: challenges.authChallengeDetected
+          ? `${summaryBase} Warning: detected ${challenges.reasons.join(', ')} (human intervention required; never bypassed).`
+          : summaryBase,
+        evidenceRefs: [
+          `url:${finalUrl.toString()}`,
+          `http:${status}`,
+          ...(challenges.authChallengeDetected ? ['challenge:detected'] : []),
+        ],
       },
     };
   }
@@ -420,6 +512,132 @@ export class PlaywrightAdapter {
       screenshotRef: null,
       downloadRef: null,
       verification: { method: 'dom_snapshot_read', verified: true, summary: 'Captured sanitized structured page snapshot.', evidenceRefs: [`url:${currentUrl}`] },
+    };
+  }
+
+  async findText(
+    session: ActiveBrowserSession,
+    rawQuery: unknown,
+    caseSensitive = false
+  ): Promise<AdapterResult> {
+    const query = typeof rawQuery === 'string' ? rawQuery.trim() : '';
+    if (!query || query.length > 200) {
+      throw new CompanionSecurityError(
+        'INVALID_QUERY',
+        'Search query must be a non-empty string up to 200 characters.',
+        400
+      );
+    }
+    await this.syncSessionState(session);
+    const currentUrl = session.info.currentUrl ?? session.page.url();
+    const rawBody = await session.page.locator('body').innerText({ timeout: this.limits.actionTimeoutMs });
+    const clean = sanitizeText(rawBody, this.limits.maxExtractedTextBytes);
+    const haystack = caseSensitive ? clean.text : clean.text.toLowerCase();
+    const needle = caseSensitive ? query : query.toLowerCase();
+
+    const snippets: string[] = [];
+    let matchCount = 0;
+    let searchFrom = 0;
+    while (searchFrom <= haystack.length) {
+      const idx = haystack.indexOf(needle, searchFrom);
+      if (idx === -1) break;
+      matchCount += 1;
+      if (snippets.length < 10) {
+        const start = Math.max(0, idx - 60);
+        const end = Math.min(clean.text.length, idx + query.length + 60);
+        snippets.push(clean.text.slice(start, end).replace(/\s+/g, ' ').trim());
+      }
+      searchFrom = idx + Math.max(1, needle.length);
+      if (matchCount >= 500) break;
+    }
+
+    return {
+      outcome: 'completed',
+      data: {
+        url: currentUrl,
+        query: sanitizeText(query, 200).text,
+        caseSensitive,
+        found: matchCount > 0,
+        matchCount,
+        snippets,
+        truncated: clean.truncated || matchCount >= 500,
+        untrusted: true,
+      },
+      flags: clean.flags,
+      targetDescription: `page.find_text:"${sanitizeText(query, 60).text}"`,
+      beforeState: null,
+      afterState: `${matchCount} match(es)`,
+      screenshotRef: null,
+      downloadRef: null,
+      verification: {
+        method: 'dom_text_search_check',
+        verified: true,
+        summary: `Searched visible page text for "${sanitizeText(query, 60).text}": ${matchCount} match(es).`,
+        evidenceRefs: [`url:${currentUrl}`, `matches:${matchCount}`],
+      },
+    };
+  }
+
+  async inspectPageMetadata(session: ActiveBrowserSession): Promise<AdapterResult> {
+    await this.syncSessionState(session);
+    const currentUrl = session.info.currentUrl ?? session.page.url();
+    let origin = '';
+    try {
+      origin = new URL(currentUrl).origin;
+    } catch {
+      origin = '';
+    }
+    const flags = new Set<string>();
+    const titleClean = sanitizeText(await session.page.title().catch(() => ''), 500);
+    titleClean.flags.forEach((f) => flags.add(f));
+    const descriptionRaw = await session.page.locator('meta[name="description"]').first().getAttribute('content').catch(() => null);
+    const descriptionClean = descriptionRaw ? sanitizeText(descriptionRaw, 500) : null;
+    descriptionClean?.flags.forEach((f) => flags.add(f));
+    const langRaw = await session.page.locator('html').first().getAttribute('lang').catch(() => null);
+    const canonicalRaw = await session.page.locator('link[rel="canonical"]').first().getAttribute('href').catch(() => null);
+    const canonical =
+      canonicalRaw && /^https?:\/\//i.test(canonicalRaw.trim())
+        ? sanitizeText(canonicalRaw.trim(), 500).text
+        : null;
+    const interactiveCount = await session.page.locator('a, button, input, select, textarea, [role="button"]').count().catch(() => 0);
+    const formCount = await session.page.locator('form').count().catch(() => 0);
+    const challenges = await detectPageChallenges(session.page);
+    if (challenges.authChallengeDetected) flags.add('auth_challenge_detected');
+    if (challenges.captchaDetected) flags.add('captcha_detected');
+    if (challenges.loginRequired) flags.add('login_required');
+
+    return {
+      outcome: 'completed',
+      data: {
+        url: currentUrl,
+        origin,
+        title: titleClean.text,
+        description: descriptionClean?.text ?? null,
+        lang: langRaw ? sanitizeText(langRaw, 32).text : null,
+        canonical,
+        interactiveCount,
+        formCount,
+        pageStateHash: session.info.pageStateHash,
+        ...challenges,
+        untrusted: true,
+      },
+      flags: Array.from(flags),
+      targetDescription: 'page.metadata',
+      beforeState: null,
+      afterState: `title="${titleClean.text.slice(0, 60)}" forms=${formCount} interactive=${interactiveCount}`,
+      screenshotRef: null,
+      downloadRef: null,
+      verification: {
+        method: 'dom_metadata_read',
+        verified: true,
+        summary: challenges.authChallengeDetected
+          ? `Collected metadata; detected ${challenges.reasons.join(', ')} (human intervention required).`
+          : `Collected sanitized page metadata for ${origin || currentUrl}.`,
+        evidenceRefs: [
+          `url:${currentUrl}`,
+          ...(challenges.authChallengeDetected ? ['challenge:detected'] : []),
+        ],
+      },
     };
   }
 

@@ -88,7 +88,15 @@ export class EvidenceManager {
 
   getSessionDownloadDir(sessionId: string): string {
     const safeSession = sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
-    return path.join(this.downloadRootDir, safeSession);
+    if (!safeSession) {
+      throw new CompanionSecurityError('INVALID_SESSION_ID', 'Session identifier contains no valid characters.', 400);
+    }
+    const rootDir = path.resolve(this.downloadRootDir);
+    const resolvedDir = path.resolve(rootDir, safeSession);
+    if (!resolvedDir.startsWith(rootDir + path.sep)) {
+      throw new CompanionSecurityError('PATH_CONFINEMENT_VIOLATION', 'Resolved session download path escapes root directory.', 403);
+    }
+    return resolvedDir;
   }
 
   async storeIsolatedDownload(input: {
@@ -112,7 +120,10 @@ export class EvidenceManager {
     const safeFileName = sanitizeFileName(input.suggestedFileName, 'download.bin');
     const dir = this.getSessionDownloadDir(input.sessionId);
     await fs.mkdir(dir, { recursive: true });
-    const isolatedPath = path.join(dir, `${downloadId}_${safeFileName}`);
+    const isolatedPath = path.resolve(dir, `${downloadId}_${safeFileName}`);
+    if (!isolatedPath.startsWith(dir + path.sep)) {
+      throw new CompanionSecurityError('PATH_CONFINEMENT_VIOLATION', 'Isolated download path escapes session directory.', 403);
+    }
     await fs.writeFile(isolatedPath, bytes);
 
     const record: DownloadArtifactRecord = {

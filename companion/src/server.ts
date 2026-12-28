@@ -164,6 +164,9 @@ export async function startCompanionServer(
             version: '1.0.0',
             status: shuttingDown ? 'stopping' : 'running',
             loopbackOnly: true,
+            platform: process.platform,
+            chromiumAvailable: browserManager.hasChromiumExecutable(),
+            allowLocalhostForDev: config.allowLocalhostForDev,
             browserLaunched: browserManager.isLaunched(),
             activeBrowserSessions: sessionManager.listSessions().length,
             activePairedClients: auth.activeSessionCount(),
@@ -226,6 +229,9 @@ export async function startCompanionServer(
 
       if (urlPath === '/v1/disconnect') {
         auth.revokeSession(pairedSession.companionSessionId);
+        if (auth.activeSessionCount() === 0) {
+          approvalBridge.clear();
+        }
         await sessionManager.closeAll('revoked');
         writeJson(res, 200, { ok: true, disconnected: true }, corsOrigin);
         return;

@@ -7,6 +7,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,22 +31,57 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Setup Bun (repo lockfile package manager)
+      - name: Setup Bun (pinned lockfile-compatible version)
         uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
         with:
-          bun-version: latest
+          bun-version: '1.4.5'
 
       - name: Install dependencies deterministically
         run: bun install --frozen-lockfile
 
-      - name: TypeScript type check
+      - name: Frontend TypeScript check
         run: npm run lint
 
-      - name: Run unit & security regression tests (Vitest)
+      - name: Worker and Pages Functions TypeScript check
+        run: >-
+          npx tsc --ignoreConfig --noEmit --target es2022 --module esnext
+          --moduleResolution bundler --strict --allowImportingTsExtensions --skipLibCheck
+          worker/stagingEntry.ts worker/platformWorker.ts worker/sameOriginProxy.ts
+          worker/db/ttlCleanup.ts worker/identity/googleOidc.ts worker/oauth/oauthServer.ts
+          worker/oauth/d1OAuthStorage.ts worker/mcp/remoteMcpPlatform.ts
+          functions/v2/[[path]].ts functions/.well-known/[[path]].ts
+
+      - name: Companion TypeScript check
+        run: npx tsc -p companion/tsconfig.json --noEmit
+
+      - name: Run unit & staging security regression tests (Vitest)
         run: npm test
 
       - name: Run QA infrastructure & dashboard security tests
         run: npm run test:qa-security
+
+      - name: Run dependency vulnerability audit
+        run: bun audit
+
+      - name: Verify Pages routes & staging config isolation invariants
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const routes = JSON.parse(fs.readFileSync("public/_routes.json", "utf8"));
+            for (const req of ["/v2/*", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/v2/mcp"]) {
+              if (!Array.isArray(routes.include) || !routes.include.includes(req)) {
+                throw new Error("Missing required route in public/_routes.json: " + req);
+              }
+            }
+            const raw = fs.readFileSync("wrangler.staging.jsonc", "utf8");
+            if (raw.includes("novaka.pages.dev")) {
+              throw new Error("Staging config must never reference production origin novaka.pages.dev");
+            }
+            const cfg = JSON.parse(raw.replace(/^\s*\/\/.*$/gm, ""));
+            if (cfg.vars?.ENVIRONMENT !== "staging" || cfg.vars?.ENABLE_REMOTE_WRITES !== "false") {
+              throw new Error("Staging config must enforce ENVIRONMENT=staging and ENABLE_REMOTE_WRITES=false");
+            }
+          '
 
       - name: Build production bundle
         run: npm run build

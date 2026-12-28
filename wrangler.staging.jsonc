@@ -1,21 +1,22 @@
 {
-  // Isolated STAGING Wrangler configuration for Novel Agent Phase 5.4.
-  // DO NOT modify production `wrangler.jsonc` or invent binding IDs!
+  // Isolated STAGING Wrangler configuration for Novel Agent Phase 5.4 / Security Hardening.
+  // DO NOT modify production `wrangler.jsonc` or invent binding IDs or staging URLs!
   // Note: Staging uses D1 exclusively — no KV namespace is required.
   //
-  // Provision staging resources manually AFTER explicit user approval:
-  //   1. npx wrangler d1 create novel-agent-staging
-  //   2. Apply schema:
+  // Provision staging resources manually AFTER explicit owner approval:
+  //   1. Create an isolated staging Cloudflare Pages project (NEVER use the production Pages project).
+  //   2. npx wrangler d1 create novel-agent-staging
+  //   3. Apply schema:
   //        npx wrangler d1 execute novel-agent-staging --remote --file=worker/db/schema.sql
-  //   3. Configure secrets securely (never paste into files or chat):
+  //   4. Configure secrets securely (never paste into files or chat):
   //        openssl rand -base64 32   # exact 32-byte base64 key
   //        npx wrangler secret put TOKEN_ENCRYPTION_KEY --config wrangler.staging.jsonc
   //        npx wrangler secret put GOOGLE_OAUTH_CLIENT_ID --config wrangler.staging.jsonc
-  //   4. Set ISSUER_ORIGIN (exact HTTPS staging origin — REQUIRED when invoked via Pages Service Binding
-  //      so metadata/audience/CSRF checks never fall back to https://novel-agent-internal) and verify
-  //      ALLOWED_ORIGINS matches the exact staging Pages origin.
-  //   5. Replace the placeholder D1 ID below with the REAL ID returned by Cloudflare.
-  //   6. Deploy ONLY staging:
+  //   5. Replace BOTH <PROVISIONED_STAGING_PAGES_ORIGIN> placeholders below with the REAL
+  //      exact HTTPS staging Pages origin (never the production Pages origin).
+  //      Fail-closed validation returns HTTP 503 if either value is missing, invalid, or points to production.
+  //   6. Replace <PROVISIONED_STAGING_D1_DATABASE_ID> below with the REAL ID returned by Cloudflare.
+  //   7. Deploy ONLY staging:
   //        npx wrangler deploy --config wrangler.staging.jsonc
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "novel-agent-mcp-staging",
@@ -24,7 +25,8 @@
   "workers_dev": true,
   "vars": {
     "ENVIRONMENT": "staging",
-    "ALLOWED_ORIGINS": "https://novaka.pages.dev",
+    "ISSUER_ORIGIN": "<PROVISIONED_STAGING_PAGES_ORIGIN>",
+    "ALLOWED_ORIGINS": "<PROVISIONED_STAGING_PAGES_ORIGIN>",
     "ENABLE_REMOTE_WRITES": "false"
   }
   // Uncomment and fill with real staging D1 ID after provisioning:

@@ -24,6 +24,8 @@ export type BrowserCommandName =
   | 'browser.page.text'
   | 'browser.page.links'
   | 'browser.page.headings'
+  | 'browser.page.find_text'
+  | 'browser.page.metadata'
   | 'browser.page.screenshot'
   | 'browser.element.inspect'
   | 'browser.element.click'

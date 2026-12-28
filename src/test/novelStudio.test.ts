@@ -1394,8 +1394,10 @@ describe('Novel Agent — Real IndexedDB, Security, Isolation & Context Suite', 
     expect(registrySrc).toContain("await import('@google/genai')");
 
     const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf-8');
+    const studioShellSrc = fs.readFileSync(path.resolve('src/components/studio/NovelStudioShell.tsx'), 'utf-8');
+    expect(appSrc).toMatch(/const\s+NovelStudioShell\s*=\s*lazy\(/);
+    expect(appSrc).toMatch(/const\s+AIConnectionsModal\s*=\s*lazy\(/);
     for (const lazyComp of [
-      'AIConnectionsModal',
       'ExportModal',
       'NewProjectModal',
       'ChaptersTab',
@@ -1403,7 +1405,7 @@ describe('Novel Agent — Real IndexedDB, Security, Isolation & Context Suite', 
       'AIChatWorkspace',
       'RightInspectorPanel',
     ]) {
-      expect(appSrc).toMatch(new RegExp(`const\\s+${lazyComp}\\s*=\\s*lazy\\(`));
+      expect(studioShellSrc).toMatch(new RegExp(`const\\s+${lazyComp}\\s*=\\s*lazy\\(`));
     }
 
     await StorageService.ensureInitialized();
@@ -1937,11 +1939,13 @@ describe('Novel Agent — Real IndexedDB, Security, Isolation & Context Suite', 
   });
 
   it('35. [SOURCE CHECK] Enforces universal web-standard layout (100dvh, ARIA dialogs, Escape handling, IME guard), zero native OS wrappers, and Compatibility Matrix coverage', () => {
-    const appSrc = fs.readFileSync(path.resolve('src/App.tsx'), 'utf-8');
-    expect(appSrc).toContain('supports-[height:100dvh]:h-[100dvh]');
-    expect(appSrc).toContain('role="dialog"');
-    expect(appSrc).toContain('aria-modal="true"');
-    expect(appSrc).toContain("if (e.key !== 'Escape') return;");
+    const assistantShellSrc = fs.readFileSync(path.resolve('src/components/assistant/StandaloneAssistantShell.tsx'), 'utf-8');
+    const studioShellSrc = fs.readFileSync(path.resolve('src/components/studio/NovelStudioShell.tsx'), 'utf-8');
+    expect(assistantShellSrc).toContain('supports-[height:100dvh]:h-[100dvh]');
+    expect(studioShellSrc).toContain('supports-[height:100dvh]:h-[100dvh]');
+    expect(studioShellSrc).toContain('role="dialog"');
+    expect(studioShellSrc).toContain('aria-modal="true"');
+    expect(studioShellSrc).toContain("if (e.key !== 'Escape') return;");
 
     const chatSrc = fs.readFileSync(path.resolve('src/components/AIChatWorkspace.tsx'), 'utf-8');
     expect(chatSrc).toContain('!e.nativeEvent.isComposing');
@@ -2046,7 +2050,8 @@ describe('Novel Agent — Real IndexedDB, Security, Isolation & Context Suite', 
 
   it('38. [SOURCE CHECK] Enforces focus-trap hook wiring, ARIA tablists, keyboard list items, and IME composition guards across modules', () => {
     const modalFiles = [
-      'src/App.tsx',
+      'src/components/studio/NovelStudioShell.tsx',
+      'src/components/assistant/StandaloneAssistantShell.tsx',
       'src/components/NewProjectModal.tsx',
       'src/components/AIConnectionsModal.tsx',
       'src/components/ExportModal.tsx',

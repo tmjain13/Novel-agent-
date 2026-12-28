@@ -22,7 +22,7 @@ async function main() {
   console.log('\nSingle-use pairing credentials (expires in 2 minutes):');
   console.log(`  Challenge ID: ${view.challengeId}`);
   console.log(`  Pairing Token: ${oneTimeToken}`);
-  console.log('\nEnter these in Novel Agent → Settings → Local Execution Companion.');
+  console.log('\nEnter these in Novel Agent → Connected Services → Advanced: Local Companion Pairing.');
   console.log('Press Ctrl+C to stop cleanly.\n');
 
   const stop = async (signal: string) => {

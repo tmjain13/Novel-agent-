@@ -13,6 +13,10 @@ export interface CompanionHealthStatus {
   activeTasks: number;
   checkedAt: number;
   message: string;
+  platform?: string;
+  chromiumAvailable?: boolean;
+  loopbackOnly?: boolean;
+  allowLocalhostForDev?: boolean;
 }
 
 export interface CompanionSessionSnapshot {
@@ -285,6 +289,10 @@ export class BrowserCompanionClient {
         activeBrowserSessions: Number(data.activeBrowserSessions ?? 0),
         activeTasks: Number(data.activeTasks ?? 0),
         checkedAt,
+        platform: typeof data.platform === 'string' ? data.platform : undefined,
+        chromiumAvailable: typeof data.chromiumAvailable === 'boolean' ? data.chromiumAvailable : undefined,
+        loopbackOnly: typeof data.loopbackOnly === 'boolean' ? data.loopbackOnly : undefined,
+        allowLocalhostForDev: typeof data.allowLocalhostForDev === 'boolean' ? data.allowLocalhostForDev : undefined,
         message: this.isPaired()
           ? 'Local Execution Companion is running and paired.'
           : 'Local Execution Companion is running (awaiting explicit pairing).',
