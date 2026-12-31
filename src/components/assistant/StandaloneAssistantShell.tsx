@@ -8,6 +8,7 @@ import {
   Menu,
   MessageSquare,
   Moon,
+  MoonStar,
   Plug,
   ShieldCheck,
   Stethoscope,
@@ -54,9 +55,13 @@ const ReadinessDiagnosticsPanel = lazy(() =>
 const OnboardingWizardModal = lazy(() =>
   import('./OnboardingWizardModal').then((m) => ({ default: m.OnboardingWizardModal }))
 );
+const NightShiftPanel = lazy(() =>
+  import('./NightShiftPanel').then((m) => ({ default: m.NightShiftPanel }))
+);
 
 export type AssistantSection =
   | 'assistant'
+  | 'night-shift'
   | 'executions'
   | 'services'
   | 'hosts'
@@ -94,6 +99,7 @@ function dismissOnboardingPreference(): void {
 
 const NAV_ITEMS: Array<{ id: AssistantSection; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'assistant', label: 'Assistant', icon: MessageSquare },
+  { id: 'night-shift', label: 'Night Shift', icon: MoonStar },
   { id: 'executions', label: 'Executions', icon: ListChecks },
   { id: 'services', label: 'Connected Services', icon: Plug },
   { id: 'hosts', label: 'AI Hosts', icon: Globe },
@@ -363,6 +369,12 @@ export const StandaloneAssistantShell: React.FC<StandaloneAssistantShellProps> =
                 onOpenPermissions={() => setSection('permissions')}
                 onOpenContextGuardian={() => setSection('guardian')}
               />
+            )}
+
+            {section === 'night-shift' && (
+              <Suspense fallback={<div className="p-6 text-xs text-zinc-500">Loading Night Shift...</div>}>
+                <NightShiftPanel />
+              </Suspense>
             )}
 
             {section === 'executions' && (

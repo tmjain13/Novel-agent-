@@ -210,6 +210,47 @@ test.describe('Core Application Workflows (Synthetic Data Only)', () => {
     expect(qaReport.pageErrors, `Page errors: ${qaReport.pageErrors.join('; ')}`).toHaveLength(0);
   });
 
+  test('@quick Night Shift schedules task, pauses honestly when provider unconfigured, and exports Morning Report on 360px mobile', async ({
+    page,
+    qaReport,
+  }, testInfo) => {
+    const isMobile = testInfo.project.name.includes('mobile');
+    if (isMobile) {
+      await page.setViewportSize({ width: 360, height: 740 });
+    }
+    await page.goto('/');
+    await navigateToView(page, 'Night Shift', isMobile);
+    await expect(page.getByRole('heading', { name: 'Night Shift' })).toBeVisible();
+    await expect(page.getByText(/Remote Provider Status: Not Configured/i)).toBeVisible();
+
+    await page
+      .getByLabel('What should Novel Agent work on tonight?')
+      .fill('Audit repository security boundaries and prepare morning report');
+    await page.getByRole('button', { name: 'Schedule Night Shift Task' }).click();
+    await expect(page.getByRole('button', { name: 'Validate & Run' })).toBeVisible();
+    await page.getByRole('button', { name: 'Validate & Run' }).click();
+    await expect(page.getByText('Provider Not Configured').first()).toBeVisible();
+
+    await page.getByRole('button', { name: 'Morning Report', exact: true }).click();
+    await expect(page.getByTestId('night-shift-morning-report')).toBeVisible();
+    await expect(page.getByTestId('night-shift-morning-report')).toContainText('ENABLE_REMOTE_WRITES=false');
+    await expect(page.getByRole('button', { name: 'Export Markdown' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Export JSON' })).toBeVisible();
+
+    // Check Provider Matrix tab honestly distinguishes AI Studio Build
+    await page.getByRole('tab', { name: 'Provider Matrix' }).click();
+    await expect(page.getByText(/distinct from Google AI Studio Build/i)).toBeVisible();
+
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1
+    );
+    expect(overflow, 'Night Shift view overflowed horizontally').toBe(false);
+
+    const csp = await readCapturedCspViolations(page, qaReport);
+    expect(csp, `CSP violations found: ${csp.join('; ')}`).toHaveLength(0);
+    expect(qaReport.pageErrors, `Page errors: ${qaReport.pageErrors.join('; ')}`).toHaveLength(0);
+  });
+
   test('@quick @full Creates synthetic project, edits chapter, reloads & verifies persistence, then exports JSON', async ({
     page,
     qaReport,
