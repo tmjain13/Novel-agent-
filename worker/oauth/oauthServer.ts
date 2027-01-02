@@ -159,6 +159,16 @@ export class NovelOAuth21Server {
       }
     }
 
+    if (
+      input.token_endpoint_auth_method !== undefined &&
+      input.token_endpoint_auth_method !== 'none'
+    ) {
+      throw new OAuth21Error(
+        'invalid_client_metadata',
+        'Only public PKCE clients (token_endpoint_auth_method="none") are supported.'
+      );
+    }
+
     const scopes = input.scope ? parseAndValidateScopes(input.scope) : ['profile:read', 'capabilities:discover', 'tasks:read'];
     let clientUri: string | null = null;
     if (input.client_uri) {
@@ -583,13 +593,16 @@ export class NovelOAuth21Server {
         throw new OAuth21Error('invalid_grant', 'PKCE code_verifier validation failed.', 400);
       }
 
+      const client = await this.storage.getClient(record.clientId);
+      if (!client) {
+        throw new OAuth21Error('invalid_client', 'Unknown or revoked OAuth client.', 401);
+      }
+
       const consumed = await this.storage.markAuthCodeConsumed(codeHash, now);
       if (!consumed) {
         await this.storage.revokeRefreshFamily(record.familyId, 'auth_code_race', now);
         throw new OAuth21Error('invalid_grant', 'Authorization code already consumed.', 400);
       }
-
-      const client = await this.storage.getClient(record.clientId);
       const accessToken = randomOpaqueToken('nvc_at_', 24);
       const refreshToken = randomOpaqueToken('nvc_rt_', 28);
       const accessHash = await sha256Hex(accessToken);
@@ -680,6 +693,12 @@ export class NovelOAuth21Server {
       if (family.usedRefreshHashes.includes(rtHash) || family.activeRefreshHash !== rtHash) {
         await this.storage.revokeRefreshFamily(family.familyId, 'refresh_token_reuse_detected', now);
         throw new OAuth21Error('invalid_grant', 'Refresh token reuse detected; token family revoked.', 401);
+      }
+
+      const client = await this.storage.getClient(family.clientId);
+      if (!client) {
+        await this.storage.revokeRefreshFamily(family.familyId, 'client_revoked', now);
+        throw new OAuth21Error('invalid_client', 'Unknown or revoked OAuth client.', 401);
       }
 
       // Atomically rotate active_refresh_hash inside D1 batch transaction

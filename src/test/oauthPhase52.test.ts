@@ -333,4 +333,118 @@ describe('Phase 5.2 — Cloudflare OAuth 2.1 Authorization Server', () => {
     expect((await server.revokeToken(tokens.access_token)).revoked).toBe(true);
     await expectOAuthCode(server.validateAccessToken(tokens.access_token), 'invalid_token');
   });
+
+  it('rejects non-none token_endpoint_auth_method during DCR and blocks revoked clients at token exchange', async () => {
+    let now = 3_000_000;
+    const storage = new InMemoryOAuthStorage();
+    const server = new NovelOAuth21Server({
+      storage,
+      issuer: 'https://mcp.example.com',
+      now: () => now,
+    });
+
+    await expectOAuthCode(
+      server.registerClient({
+        client_name: 'Bad Auth Method Basic',
+        redirect_uris: ['https://app.example.com/cb'],
+        token_endpoint_auth_method: 'client_secret_basic',
+      }),
+      'invalid_client_metadata'
+    );
+    await expectOAuthCode(
+      server.registerClient({
+        client_name: 'Bad Auth Method Post',
+        redirect_uris: ['https://app.example.com/cb'],
+        token_endpoint_auth_method: 'client_secret_post',
+      }),
+      'invalid_client_metadata'
+    );
+
+    const client = await server.registerClient({
+      client_name: 'Revokable Client',
+      redirect_uris: ['https://revokable.example.com/cb'],
+      scope: 'profile:read',
+      token_endpoint_auth_method: 'none',
+    });
+
+    const verifier = 'r'.repeat(48);
+    const challenge = await sha256Base64Url(verifier);
+    const consent1 = await server.prepareConsentScreen({
+      clientId: client.clientId,
+      redirectUri: client.redirectUris[0],
+      responseType: 'code',
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      scope: 'profile:read',
+      state: 'state_rev_1',
+      userId: 'usr_cli_rev',
+    });
+    const authz1 = await server.approveAuthorization({
+      userId: 'usr_cli_rev',
+      userConfirmed: true,
+      csrfToken: consent1.csrfToken,
+      clientId: client.clientId,
+      redirectUri: client.redirectUris[0],
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      scope: 'profile:read',
+      state: 'state_rev_1',
+    });
+    const tokens = await server.exchangeToken({
+      grant_type: 'authorization_code',
+      code: authz1.code,
+      redirect_uri: client.redirectUris[0],
+      client_id: client.clientId,
+      code_verifier: verifier,
+    });
+
+    // Issue a second authorization code BEFORE revoking the client
+    const consent2 = await server.prepareConsentScreen({
+      clientId: client.clientId,
+      redirectUri: client.redirectUris[0],
+      responseType: 'code',
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      scope: 'profile:read',
+      state: 'state_rev_2',
+      userId: 'usr_cli_rev',
+    });
+    const authz2 = await server.approveAuthorization({
+      userId: 'usr_cli_rev',
+      userConfirmed: true,
+      csrfToken: consent2.csrfToken,
+      clientId: client.clientId,
+      redirectUri: client.redirectUris[0],
+      codeChallenge: challenge,
+      codeChallengeMethod: 'S256',
+      scope: 'profile:read',
+      state: 'state_rev_2',
+    });
+
+    // Revoke the registered client
+    await storage.saveClient({ ...client, revokedAt: now });
+
+    // Revoked client cannot exchange pending authorization code
+    await expectOAuthCode(
+      server.exchangeToken({
+        grant_type: 'authorization_code',
+        code: authz2.code,
+        redirect_uri: client.redirectUris[0],
+        client_id: client.clientId,
+        code_verifier: verifier,
+      }),
+      'invalid_client'
+    );
+
+    // Revoked client cannot refresh tokens, and the refresh family is revoked
+    await expectOAuthCode(
+      server.exchangeToken({
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refresh_token,
+        client_id: client.clientId,
+      }),
+      'invalid_client'
+    );
+    await expectOAuthCode(server.validateAccessToken(tokens.access_token), 'invalid_token');
+  });
 });
